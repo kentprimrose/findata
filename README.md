@@ -2,6 +2,8 @@
 
 findata
 
+Phase-one synthetic MCP prototype and environment status: [PHASE1.md](PHASE1.md).
+
 
 
 ## Requirements

@@ -1,0 +1,20 @@
+# Synthetic phase-one prototype only. These routes are not executed.
+timezone = "America/Chicago"
+incremental_ai_budget_usd = 0.0
+broker_enabled = false
+remote_mcp_enabled = false
+
+[models.claude]
+model = "claude-opus-5.5"
+harness = "claude"
+effort = "high"
+
+[models.gpt]
+model = "gpt-6.3-astra"
+harness = "codex"
+effort = "high"
+
+[models.gemini]
+model = "gemini-4-neon-high"
+harness = "agy"
+effort = "high"

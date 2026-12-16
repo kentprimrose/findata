@@ -2,6 +2,12 @@
 
 Record a concise entry for each commit, with its date and a summary of the changes. Add new entries at the top. Do not include credentials, account details, or other sensitive data.
 
+## 2026-12-15 — Phase 1 in progress
+
+- Add a synthetic-only stdio MCP prototype and an initial validated phase-one configuration.
+- Add a real MCP client round-trip test and configuration safety tests.
+- Document the local dependency spike, initial data-source inventory, and remaining Linux and integration checks.
+
 ## 2026-12-15
 
 - Add a portfolio briefing collector that reads the existing Google Sheets tracker and publishes sourced financial metrics, run status, and explicit data gaps.
