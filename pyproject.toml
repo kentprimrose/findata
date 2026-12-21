@@ -5,13 +5,7 @@ description = "findata"
 readme = "README.md"
 requires-python = ">=3.15.3"
 dependencies = [
-    "mcp>=2.3,<3",
 ]
-
-[project.scripts]
-findata = "findata.collector:main"
-findata-config-check = "findata.config:main"
-findata-mcp-prototype = "findata.mcp_prototype:main"
 
 [dependency-groups]
 dev = [
