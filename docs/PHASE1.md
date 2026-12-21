@@ -2,7 +2,7 @@
 
 ## What works
 
-- `config/phase1.toml` is an explicit, synthetic-only configuration. Validate it with `uv run findata-config-check config/phase1.toml`. Unknown settings, a nonzero incremental AI budget, broker access and remote MCP access are rejected. Model routes are descriptive only; no models are invoked. This is an initial schema, not the complete multi-file/private-override configuration specified in `PLAN.md`.
+- `config/phase1.toml` is an explicit, synthetic-only configuration. Validate it with `uv run findata-config-check config/phase1.toml`. Unknown settings, a nonzero incremental AI budget, broker access and remote MCP access are rejected. Model routes are descriptive only; no models are invoked. This is an initial schema, not the complete multi-file/private-override configuration specified in `docs/PLAN.md`.
 - `uv run findata-mcp-prototype` starts an MCP **stdio** server with one read-only synthetic `get_data_health` tool. It has no real market, portfolio, filesystem, broker, Google or model integration. It is not a production or network service. The test suite uses an actual MCP client over a subprocess to initialize, list and call the tool.
 - The existing collector remains the `findata` command. Phase one does not deploy or schedule anything.
 
