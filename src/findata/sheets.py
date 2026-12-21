@@ -224,6 +224,71 @@ class SheetsClient:
                 f"Failed to create/rename tabs (HTTP {resp.status_code})."
             )
 
+    def ensure_account_tabs_from_template(
+        self,
+        template_title: str,
+        titles: Sequence[str],
+        *,
+        start_index: int = 2,
+    ) -> list[str]:
+        """Create missing tabs by duplicating ``template_title`` to copy formatting.
+
+        Existing tabs with the same title are left untouched so their custom
+        formatting is preserved.
+
+        Args:
+            template_title: Name of the template tab (e.g. ``Combined``).
+            titles: Ordered account tab titles to ensure exist.
+            start_index: Zero-based tab index where new tabs start.
+
+        Returns:
+            List of newly created tab titles.
+
+        Raises:
+            SheetsError: If the template tab is missing or duplication fails.
+        """
+        if not titles:
+            return []
+        meta = self._get_metadata()
+        existing = {
+            str(sheet["properties"]["title"]): int(sheet["properties"]["sheetId"])
+            for sheet in meta.get("sheets", [])
+        }
+        template_id = existing.get(template_title)
+        if template_id is None:
+            raise SheetsError(f"Template tab '{template_title}' not found.")
+
+        requests_payload: list[dict[str, Any]] = []
+        created: list[str] = []
+        for offset, title in enumerate(titles):
+            if title in existing:
+                continue
+            requests_payload.append(
+                {
+                    "duplicateSheet": {
+                        "sourceSheetId": template_id,
+                        "insertSheetIndex": start_index + offset,
+                        "newSheetName": title,
+                    }
+                }
+            )
+            created.append(title)
+
+        if not requests_payload:
+            return []
+        resp = self._session.post(
+            f"{self._base_url}:batchUpdate",
+            headers=self._headers,
+            json={"requests": requests_payload},
+            timeout=30,
+        )
+        if not resp.ok:
+            raise SheetsError(
+                f"Failed to duplicate template tab '{template_title}' "
+                f"(HTTP {resp.status_code})."
+            )
+        return created
+
     def hide_column(self, title: str, column_index: int) -> None:
         """Hide a single zero-indexed column without altering cell formatting.
 

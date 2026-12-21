@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 ACCOUNTS_HEADERS: list[str] = [
@@ -22,7 +22,6 @@ COMBINED_HEADERS: list[str] = [
     "Price",
     "Market\nValue",
     "Cost\nBasis",
-    "Open\nP/L",
     "Dividend\nPeriod",
     "Ex-Dividend\nDate",
     "Dividend\nDate",
@@ -96,6 +95,52 @@ class PortfolioSnapshot:
     account_rows: list[list[CellValue]]
     account_count: int
     position_count: int
+    account_tabs: dict[str, list[list[CellValue]]] = field(default_factory=dict)
+
+
+_INVALID_SHEET_TITLE_RE = re.compile(r"[\\/?*\[\]:]")
+
+
+def sanitize_sheet_title(name: str) -> str:
+    """Return a valid Google Sheets tab title (max 100 chars, no reserved chars).
+
+    Args:
+        name: Desired tab title.
+
+    Returns:
+        Sanitized tab title.
+    """
+    cleaned = " ".join(_INVALID_SHEET_TITLE_RE.sub(" ", name).split())
+    return (cleaned or "Account")[:100]
+
+
+def _fill_combined_formulas(rows: list[list[CellValue]]) -> None:
+    """Populate row-relative formulas in place for a Combined-format table."""
+    for idx, row in enumerate(rows, start=2):
+        row[0] = (
+            f'=IFERROR(INDEX(Accounts!$C$2:$C,MATCH(B{idx},Accounts!$A$2:$A,0)),"")'
+        )
+        row[5] = f'=IFERROR(GOOGLEFINANCE(C{idx},"price"),"")'
+        row[6] = f'=IF(AND(ISNUMBER(E{idx}),ISNUMBER(F{idx})),E{idx}*F{idx},"")'
+        row[13] = (
+            f"=IF(AND(ISNUMBER(F{idx}),ISNUMBER(M{idx}),M{idx}>0),"
+            f'(F{idx}-M{idx})/M{idx},"")'
+        )
+
+
+def _unique_tab_title(base: str, used: set[str]) -> str:
+    candidate = sanitize_sheet_title(base)
+    if candidate not in used:
+        used.add(candidate)
+        return candidate
+    suffix = 2
+    while True:
+        trimmed = candidate[: 100 - len(f" ({suffix})")]
+        numbered = f"{trimmed} ({suffix})"
+        if numbered not in used:
+            used.add(numbered)
+            return numbered
+        suffix += 1
 
 
 def mask_account_number(account_number: str) -> str:
@@ -453,7 +498,6 @@ def _position_row(
         "",  # Filled with =GOOGLEFINANCE formula once row index is known.
         "",  # Filled with =Quantity*Price formula once row index is known.
         cost_basis,
-        _number(position.get("longOpenProfitLoss")),
         div_period,
         ex_date,
         pay_date,
@@ -538,21 +582,30 @@ def build_snapshot(
     account_data.sort(key=lambda row: str(row[0]))
     combined_data.sort(key=lambda row: (str(row[1]), str(row[2])))
 
-    # Fill live formulas now that row numbers are finalized.
-    for idx, row in enumerate(combined_data, start=2):
-        row[0] = (
-            f'=IFERROR(INDEX(Accounts!$C$2:$C,MATCH(B{idx},Accounts!$A$2:$A,0)),"")'
-        )
-        row[5] = f'=IFERROR(GOOGLEFINANCE(C{idx},"price"),"")'
-        row[6] = f'=IF(AND(ISNUMBER(E{idx}),ISNUMBER(F{idx})),E{idx}*F{idx},"")'
-        row[14] = (
-            f"=IF(AND(ISNUMBER(F{idx}),ISNUMBER(N{idx}),N{idx}>0),"
-            f'(F{idx}-N{idx})/N{idx},"")'
-        )
+    # Group rows per account in Accounts order with tab-local formulas.
+    by_account_label: dict[str, list[list[CellValue]]] = {}
+    for row in combined_data:
+        by_account_label.setdefault(str(row[1]), []).append(list(row))
+
+    used_titles: set[str] = {"Accounts", "Combined"}
+    account_tabs: dict[str, list[list[CellValue]]] = {}
+    for acct_row in account_data:
+        label = str(acct_row[0])
+        acct_name = str(acct_row[2])
+        tab_rows = [list(r) for r in by_account_label.get(label, [])]
+        if not tab_rows:
+            continue
+        tab_title = _unique_tab_title(acct_name or label, used_titles)
+        _fill_combined_formulas(tab_rows)
+        account_tabs[tab_title] = [list(COMBINED_HEADERS), *tab_rows]
+
+    # Fill live formulas on Combined now that row numbers are finalized.
+    _fill_combined_formulas(combined_data)
 
     return PortfolioSnapshot(
         combined_rows=[list(COMBINED_HEADERS), *combined_data],
         account_rows=[list(ACCOUNTS_HEADERS), *account_data],
         account_count=len(account_data),
         position_count=len(combined_data),
+        account_tabs=account_tabs,
     )

@@ -128,6 +128,7 @@ def test_build_snapshot_uses_account_names_cost_basis_and_formula() -> None:
 
     assert snapshot.account_count == 2
     assert snapshot.position_count == 1
+    assert list(snapshot.account_tabs) == ["Taxable Margin"]
     assert snapshot.account_rows == [
         ACCOUNTS_HEADERS,
         ["****2222", "CASH", ""],
@@ -143,13 +144,12 @@ def test_build_snapshot_uses_account_names_cost_basis_and_formula() -> None:
         '=IFERROR(GOOGLEFINANCE(C2,"price"),"")',
         '=IF(AND(ISNUMBER(E2),ISNUMBER(F2)),E2*F2,"")',
         1800.25,
-        200.0,
         "Quarterly",
         "2026-12-20",
         "2026-12-28",
         0.0135,
         195.0,
-        '=IF(AND(ISNUMBER(F2),ISNUMBER(N2),N2>0),(F2-N2)/N2,"")',
+        '=IF(AND(ISNUMBER(F2),ISNUMBER(M2),M2>0),(F2-M2)/M2,"")',
     ]
 
 
@@ -285,3 +285,13 @@ def test_build_snapshot_reuses_existing_cost_basis_for_unchanged() -> None:
     )
     by_symbol = {row[2]: row[7] for row in snapshot.combined_rows[1:]}
     assert by_symbol == {"VTI": 1800.25, "SPY": 3500.0}
+    assert list(snapshot.account_tabs) == ["Taxable"]
+    tab_rows = snapshot.account_tabs["Taxable"]
+    assert tab_rows[0] == COMBINED_HEADERS
+    assert len(tab_rows) == 3
+    assert tab_rows[1][0] == (
+        '=IFERROR(INDEX(Accounts!$C$2:$C,MATCH(B2,Accounts!$A$2:$A,0)),"")'
+    )
+    assert tab_rows[2][0] == (
+        '=IFERROR(INDEX(Accounts!$C$2:$C,MATCH(B3,Accounts!$A$2:$A,0)),"")'
+    )

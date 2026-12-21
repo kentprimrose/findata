@@ -247,10 +247,27 @@ def run(args: argparse.Namespace) -> int:
     )
     log(f"Hiding Account Num column (B) on {COMBINED_TAB}...")
     sheets.hide_column(COMBINED_TAB, 1)
+
+    tab_titles = list(snapshot.account_tabs)
+    created_tabs = sheets.ensure_account_tabs_from_template(
+        COMBINED_TAB,
+        tab_titles,
+        start_index=2,
+    )
+    if created_tabs:
+        log(f"Created {len(created_tabs)} account tabs: {', '.join(created_tabs)}")
+    for tab_title, tab_rows in snapshot.account_tabs.items():
+        log(f"Writing {tab_title} tab ({len(tab_rows)} rows)...")
+        sheets.replace_tab_values(
+            tab_title,
+            tab_rows,
+            value_input_option="USER_ENTERED",
+        )
     print(
-        f"Loaded {snapshot.account_count} accounts ({accounts_cells} cells) and "
+        f"Loaded {snapshot.account_count} accounts ({accounts_cells} cells), "
         f"{snapshot.position_count} positions ({combined_cells} cells; "
-        f"{recalculated} cost basis recalculated) into {args.spreadsheet_id}."
+        f"{recalculated} cost basis recalculated), and "
+        f"{len(snapshot.account_tabs)} account tabs into {args.spreadsheet_id}."
     )
     return 0
 

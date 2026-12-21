@@ -144,3 +144,42 @@ def test_hide_column_sets_hidden_by_user() -> None:
             }
         }
     ]
+
+
+def test_ensure_account_tabs_from_template_duplicates_missing_only() -> None:
+    """Missing account tabs are duplicated from Combined; existing ones stay."""
+    session = _FakeSession(
+        get_responses=[
+            _FakeResponse(
+                200,
+                {
+                    "sheets": [
+                        {"properties": {"sheetId": 1, "title": "Accounts"}},
+                        {"properties": {"sheetId": 2, "title": "Combined"}},
+                        {"properties": {"sheetId": 3, "title": "Roth IRA Kent"}},
+                    ]
+                },
+            )
+        ],
+        post_responses=[_FakeResponse(200, {})],
+    )
+    client = SheetsClient("sheet-id", "token", session=cast(requests.Session, session))
+    created = client.ensure_account_tabs_from_template(
+        "Combined",
+        ["Roth IRA Kent", "Savings Joint"],
+        start_index=2,
+    )
+
+    assert created == ["Savings Joint"]
+    method, url, kwargs = session.calls[-1]
+    assert method == "POST"
+    assert url.endswith(":batchUpdate")
+    assert kwargs["json"]["requests"] == [
+        {
+            "duplicateSheet": {
+                "sourceSheetId": 2,
+                "insertSheetIndex": 3,
+                "newSheetName": "Savings Joint",
+            }
+        }
+    ]
