@@ -1,4 +1,4 @@
-"""Per-holding research tab builders covering Tier 1 and Tier 2 rubrics."""
+"""Per-holding research tab builders and shared Economic Data tab."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from findata.holdings import (
 )
 
 HOLDING_TAB_HEADERS: list[str] = ["Rubric", "Metric", "Value", "Source"]
+ECONOMIC_TAB_NAME = "Economic Data"
 
 DIVIDEND_FREQ_LABELS: dict[int, str] = {
     1: "Annual",
@@ -36,10 +37,7 @@ _TIER1_BDC_BUZZ_METRICS: tuple[str, ...] = (
     "Net Debt / Equity",
     "Multi-Year ROE",
     "Short-Term Target Price",
-    "ICE BofA Single-B Effective Yield",
     "14-Day RSI",
-    "VIX",
-    "CNN Fear & Greed",
 )
 
 _TIER1_SYSTEMATIC_INCOME_METRICS: tuple[str, ...] = (
@@ -70,21 +68,20 @@ _TIER1_SYSTEMATIC_INCOME_METRICS: tuple[str, ...] = (
     "Issuer Asset Coverage",
 )
 
-_TIER2_MONEY_PRINTER_METRICS: tuple[str, ...] = (
-    "Fed Balance Sheet (WALCL)",
-    "Bank Reserve Balances (WRESBAL)",
-    "Reverse Repo Balance (RRPONTSYD)",
-    "Treasury General Account (WTREGEN)",
-    "T-Bill vs Coupon Issuance Mix",
-    "HY Credit Spread (OAS)",
-    "MOVE Index",
-    "SLR / Basel III Regime",
-    "Macro Liquidity Regime",
+_ECONOMIC_METRICS: tuple[tuple[str, str], ...] = (
+    ("Tier 1 — BDC Buzz", "ICE BofA Single-B Effective Yield"),
+    ("Tier 1 — BDC Buzz", "VIX"),
+    ("Tier 1 — BDC Buzz", "CNN Fear & Greed"),
+    ("Tier 2 — The Money Printer", "Fed Balance Sheet (WALCL)"),
+    ("Tier 2 — The Money Printer", "Bank Reserve Balances (WRESBAL)"),
+    ("Tier 2 — The Money Printer", "Reverse Repo Balance (RRPONTSYD)"),
+    ("Tier 2 — The Money Printer", "Treasury General Account (WTREGEN)"),
+    ("Tier 2 — The Money Printer", "T-Bill vs Coupon Issuance Mix"),
+    ("Tier 2 — The Money Printer", "HY Credit Spread (OAS)"),
+    ("Tier 2 — The Money Printer", "MOVE Index"),
+    ("Tier 2 — The Money Printer", "SLR / Basel III Regime"),
+    ("Tier 2 — The Money Printer", "Macro Liquidity Regime"),
 )
-
-
-def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def _fmt_date(raw: Any) -> str:
@@ -267,6 +264,28 @@ def _overview_rows(
     ]
 
 
+def build_economic_data_rows(
+    macro_metrics: Mapping[str, tuple[CellValue, str]] | None = None,
+) -> list[list[CellValue]]:
+    """Build rows for the shared ``Economic Data`` tab.
+
+    Args:
+        macro_metrics: Optional mapping of metric name to ``(value, source)``.
+
+    Returns:
+        Headered rows containing all non-ticker-specific macro and market data.
+    """
+    lookup = macro_metrics or {}
+    rows: list[list[CellValue]] = [list(HOLDING_TAB_HEADERS)]
+    for rubric, metric in _ECONOMIC_METRICS:
+        if metric in lookup:
+            val, src = lookup[metric]
+            rows.append([rubric, metric, val, src])
+        else:
+            rows.append([rubric, metric, "NA", "NA"])
+    return rows
+
+
 def build_holding_tabs(
     accounts: Sequence[dict[str, Any]],
     *,
@@ -279,8 +298,9 @@ def build_holding_tabs(
     fetched_navs: Mapping[str, float] | None = None,
     descriptions: Mapping[str, str] | None = None,
     nav_types: Mapping[str, str] | None = None,
+    rsi_by_symbol: Mapping[str, float] | None = None,
 ) -> dict[str, list[list[CellValue]]]:
-    """Build one rubric-structured research tab per currently held symbol.
+    """Build one ticker-specific research tab per currently held symbol.
 
     Args:
         accounts: Account objects returned by ``fetch_accounts_with_positions``.
@@ -293,6 +313,7 @@ def build_holding_tabs(
         fetched_navs: Optional mapping of uppercase symbol to fetched NAV.
         descriptions: Optional mapping of symbol to Schwab reference description.
         nav_types: Optional mapping of uppercase symbol to ``CEF`` or ``BDC``.
+        rsi_by_symbol: Optional mapping of uppercase symbol to 14-day RSI.
 
     Returns:
         Sorted mapping of ``symbol -> rows`` for every currently held symbol.
@@ -308,6 +329,7 @@ def build_holding_tabs(
     nav_lookup = fetched_navs or {}
     desc_lookup = descriptions or {}
     type_lookup = nav_types or {}
+    rsi_lookup = rsi_by_symbol or {}
 
     tabs: dict[str, list[list[CellValue]]] = {}
     for sym in sorted(agg):
@@ -336,11 +358,19 @@ def build_holding_tabs(
             ]
         )
         for metric in _TIER1_BDC_BUZZ_METRICS:
-            rows.append(["Tier 1 — BDC Buzz", metric, "NA", "NA"])
+            if metric == "14-Day RSI" and sym in rsi_lookup:
+                rows.append(
+                    [
+                        "Tier 1 — BDC Buzz",
+                        metric,
+                        rsi_lookup[sym],
+                        "Schwab Price History",
+                    ]
+                )
+            else:
+                rows.append(["Tier 1 — BDC Buzz", metric, "NA", "NA"])
         for metric in _TIER1_SYSTEMATIC_INCOME_METRICS:
             rows.append(["Tier 1 — Systematic Income", metric, "NA", "NA"])
-        for metric in _TIER2_MONEY_PRINTER_METRICS:
-            rows.append(["Tier 2 — The Money Printer", metric, "NA", "NA"])
 
         tabs[sym] = rows
     return tabs

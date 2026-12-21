@@ -22,6 +22,7 @@ SCHWAB_ACCOUNT_NUMBERS_URL = (
     "https://api.schwabapi.com/trader/v1/accounts/accountNumbers"
 )
 SCHWAB_QUOTES_URL = "https://api.schwabapi.com/marketdata/v1/quotes"
+SCHWAB_PRICE_HISTORY_URL = "https://api.schwabapi.com/marketdata/v1/pricehistory"
 TOKEN_REFRESH_MARGIN_SECONDS = 120
 MAX_TRANSACTION_WINDOW_DAYS = 364
 
@@ -464,6 +465,54 @@ def fetch_quote_metadata(
             if isinstance(desc, str) and desc:
                 descriptions[orig_sym] = desc
     return fundamentals, descriptions
+
+
+def fetch_daily_closes(
+    config: SchwabConfig,
+    symbol: str,
+    *,
+    months: int = 3,
+    session: requests.Session | None = None,
+) -> list[float]:
+    """Fetch chronological daily closing prices for a symbol from Schwab.
+
+    Args:
+        config: Schwab OAuth app configuration.
+        symbol: Position symbol (preferreds ``ROOT-X`` are mapped to ``ROOT/PRX``).
+        months: Trailing number of months to request.
+        session: Optional requests session for HTTP calls.
+
+    Returns:
+        List of closing prices (empty list if unavailable or request fails).
+    """
+    client = session or requests.Session()
+    access_token = get_valid_access_token(config, session=client)
+    quote_sym = to_schwab_quote_symbol(symbol)
+    try:
+        resp = client.get(
+            SCHWAB_PRICE_HISTORY_URL,
+            params={
+                "symbol": quote_sym,
+                "periodType": "month",
+                "period": months,
+                "frequencyType": "daily",
+                "frequency": 1,
+            },
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=15,
+        )
+    except requests.RequestException:
+        return []
+    if not resp.ok:
+        return []
+    candles = resp.json().get("candles") or []
+    return [
+        float(c["close"])
+        for c in candles
+        if isinstance(c, dict)
+        and isinstance(c.get("close"), (int, float))
+        and not isinstance(c.get("close"), bool)
+    ]
 
 
 def fetch_fundamentals(

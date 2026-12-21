@@ -5,11 +5,21 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from findata.holding_tabs import build_holding_tabs
+from findata.fred import (
+    DEFAULT_FRED_KEY_PATH,
+    fetch_fred_macro_metrics,
+    load_fred_api_key,
+)
+from findata.holding_tabs import (
+    ECONOMIC_TAB_NAME,
+    build_economic_data_rows,
+    build_holding_tabs,
+)
 from findata.holdings import (
+    CellValue,
     build_snapshot,
     compute_cost_basis,
     extract_account_names,
@@ -19,14 +29,17 @@ from findata.holdings import (
 )
 from findata.nav import DEFAULT_SEC_USER_AGENT, fetch_navs_with_sources
 from findata.schwab import (
+    SchwabConfig,
     SchwabError,
     fetch_account_hashes,
     fetch_accounts_with_positions,
+    fetch_daily_closes,
     fetch_quote_metadata,
     fetch_trade_history,
     load_schwab_config,
 )
 from findata.sheets import SheetsClient, SheetsError
+from findata.technicals import compute_rsi_14, fetch_move_index
 
 DEFAULT_SCHWAB_CONFIG = "~/.config/findata/schwab.json"
 DEFAULT_GOOGLE_KEY = "~/.config/findata/google-sa.json"
@@ -60,6 +73,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             f"Path to Google service account key JSON (default: {DEFAULT_GOOGLE_KEY})."
         ),
+    )
+    parser.add_argument(
+        "--fred-key",
+        default=os.environ.get("FINDATA_FRED_KEY", DEFAULT_FRED_KEY_PATH),
+        help=f"Path to FRED API key file (default: {DEFAULT_FRED_KEY_PATH}).",
     )
     parser.add_argument(
         "--spreadsheet-id",
@@ -105,6 +123,49 @@ def _make_logger(verbose: bool):
             print(message, flush=True)
 
     return log
+
+
+def _collect_macro_metrics(
+    fred_key_path: Path,
+    verbose: bool,
+    log: Callable[[str], None],
+) -> dict[str, tuple[CellValue, str]]:
+    metrics: dict[str, tuple[CellValue, str]] = {}
+    fred_key = load_fred_api_key(fred_key_path)
+    if fred_key:
+        log("Fetching FRED macro & credit metrics...")
+        metrics.update(
+            fetch_fred_macro_metrics(
+                fred_key,
+                on_progress=log if verbose else None,
+            )
+        )
+    else:
+        log(f"FRED key not found at {fred_key_path}; skipping FRED metrics.")
+
+    log("Fetching MOVE index from Yahoo Finance...")
+    move_val = fetch_move_index()
+    if move_val is not None:
+        metrics["MOVE Index"] = (move_val, "Yahoo ^MOVE")
+        log(f"  MOVE Index: {move_val} [Yahoo ^MOVE]")
+    return metrics
+
+
+def _collect_rsi(
+    config: SchwabConfig,
+    symbols: set[str],
+    log: Callable[[str], None],
+) -> dict[str, float]:
+    log(f"Fetching 14-Day RSI from Schwab for {len(symbols)} symbols...")
+    rsi_by_symbol: dict[str, float] = {}
+    for sym in sorted(symbols):
+        if not sym:
+            continue
+        rsi = compute_rsi_14(fetch_daily_closes(config, sym, months=3))
+        if rsi is not None:
+            rsi_by_symbol[sym.upper()] = rsi
+            log(f"  RSI(14) {sym}: {rsi}")
+    return rsi_by_symbol
 
 
 def run(args: argparse.Namespace) -> int:
@@ -265,6 +326,19 @@ def run(args: argparse.Namespace) -> int:
             value_input_option="USER_ENTERED",
         )
 
+    macro_metrics = _collect_macro_metrics(Path(args.fred_key), args.verbose, log)
+    rsi_by_symbol = _collect_rsi(config, symbols, log)
+
+    economic_rows = build_economic_data_rows(macro_metrics)
+    log(f"Ensuring {ECONOMIC_TAB_NAME} tab...")
+    sheets.ensure_tabs([ECONOMIC_TAB_NAME])
+    log(f"Writing {ECONOMIC_TAB_NAME} tab ({len(economic_rows)} rows)...")
+    sheets.replace_tab_values(
+        ECONOMIC_TAB_NAME,
+        economic_rows,
+        value_input_option="USER_ENTERED",
+    )
+
     holding_tabs = build_holding_tabs(
         accounts,
         mask_accounts=mask_accounts,
@@ -275,6 +349,7 @@ def run(args: argparse.Namespace) -> int:
         fetched_navs=fetched_navs,
         descriptions=descriptions,
         nav_types=nav_types,
+        rsi_by_symbol=rsi_by_symbol,
     )
     log(f"Ensuring {len(holding_tabs)} per-holding rubric tabs...")
     sheets.ensure_tabs(list(holding_tabs))

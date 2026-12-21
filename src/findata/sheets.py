@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -336,6 +337,40 @@ class SheetsClient:
                 f"(HTTP {resp.status_code})."
             )
 
+    def _write_with_retry(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: Mapping[str, str] | None = None,
+        json_body: Mapping[str, Any] | None = None,
+        max_attempts: int = 5,
+    ) -> requests.Response:
+        for attempt in range(1, max_attempts + 1):
+            if method == "POST":
+                resp = self._session.post(
+                    url,
+                    headers=self._headers,
+                    params=params,
+                    json=json_body,
+                    timeout=30,
+                )
+            else:
+                resp = self._session.put(
+                    url,
+                    headers=self._headers,
+                    params=params,
+                    json=json_body,
+                    timeout=30,
+                )
+            if resp.ok:
+                return resp
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < max_attempts:
+                time.sleep(min(2**attempt, 16))
+                continue
+            return resp
+        return resp  # pragma: no cover
+
     def replace_tab_values(
         self,
         title: str,
@@ -358,10 +393,9 @@ class SheetsClient:
             SheetsError: If clearing or writing fails.
         """
         clear_range = quote(f"'{title}'", safe="")
-        clear_resp = self._session.post(
+        clear_resp = self._write_with_retry(
+            "POST",
             f"{self._base_url}/values/{clear_range}:clear",
-            headers=self._headers,
-            timeout=30,
         )
         if not clear_resp.ok:
             raise SheetsError(
@@ -369,12 +403,11 @@ class SheetsClient:
             )
 
         write_range = quote(f"'{title}'!A1", safe="")
-        write_resp = self._session.put(
+        write_resp = self._write_with_retry(
+            "PUT",
             f"{self._base_url}/values/{write_range}",
-            headers=self._headers,
             params={"valueInputOption": value_input_option},
-            json={"majorDimension": "ROWS", "values": [list(r) for r in rows]},
-            timeout=30,
+            json_body={"majorDimension": "ROWS", "values": [list(r) for r in rows]},
         )
         if not write_resp.ok:
             raise SheetsError(
