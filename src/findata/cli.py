@@ -8,6 +8,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from findata.holding_tabs import build_holding_tabs
 from findata.holdings import (
     build_snapshot,
     compute_cost_basis,
@@ -263,11 +264,30 @@ def run(args: argparse.Namespace) -> int:
             tab_rows,
             value_input_option="USER_ENTERED",
         )
+
+    holding_tabs = build_holding_tabs(
+        accounts,
+        mask_accounts=mask_accounts,
+        account_names=account_names,
+        cost_basis_by_account=cost_basis_by_account,
+        existing_positions=existing_positions,
+        fundamentals=fundamentals,
+        fetched_navs=fetched_navs,
+        descriptions=descriptions,
+        nav_types=nav_types,
+    )
+    log(f"Ensuring {len(holding_tabs)} per-holding rubric tabs...")
+    sheets.ensure_tabs(list(holding_tabs))
+    for sym, tab_rows in holding_tabs.items():
+        log(f"Writing holding tab {sym} ({len(tab_rows)} rows)...")
+        sheets.replace_tab_values(sym, tab_rows, value_input_option="USER_ENTERED")
+
     print(
         f"Loaded {snapshot.account_count} accounts ({accounts_cells} cells), "
         f"{snapshot.position_count} positions ({combined_cells} cells; "
-        f"{recalculated} cost basis recalculated), and "
-        f"{len(snapshot.account_tabs)} account tabs into {args.spreadsheet_id}."
+        f"{recalculated} cost basis recalculated), "
+        f"{len(snapshot.account_tabs)} account tabs, and "
+        f"{len(holding_tabs)} holding tabs into {args.spreadsheet_id}."
     )
     return 0
 
