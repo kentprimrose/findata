@@ -6,6 +6,7 @@ from findata.holdings import (
     ACCOUNTS_HEADERS,
     COMBINED_HEADERS,
     build_snapshot,
+    classify_security_type,
     compute_cost_basis,
     extract_account_names,
     extract_existing_navs,
@@ -137,18 +138,36 @@ def test_build_snapshot_uses_account_names_cost_basis_and_formula() -> None:
         '=IFERROR(INDEX(Accounts!$C$2:$C,MATCH(B2,Accounts!$A$2:$A,0)),"")',
         "****8888",
         "VTI",
+        "ETF",
         10.0,
-        1800.25,
         '=IFERROR(GOOGLEFINANCE(C2,"price"),"")',
-        2000.0,
+        '=IF(AND(ISNUMBER(E2),ISNUMBER(F2)),E2*F2,"")',
+        1800.25,
         200.0,
         "Quarterly",
         "2026-12-20",
         "2026-12-28",
         0.0135,
         195.0,
-        '=IF(AND(ISNUMBER(F2),ISNUMBER(M2),M2>0),(F2-M2)/M2,"")',
+        '=IF(AND(ISNUMBER(F2),ISNUMBER(N2),N2>0),(F2-N2)/N2,"")',
     ]
+
+
+def test_classify_security_type() -> None:
+    """Brief security-type labels distinguish CEF, BDC, ETF, Note, PFD, and Stock."""
+    assert (
+        classify_security_type("BBN", "COLLECTIVE_INVESTMENT", nav_type="CEF") == "CEF"
+    )
+    assert classify_security_type("BBDC", "EQUITY", nav_type="BDC") == "BDC"
+    assert (
+        classify_security_type("SGOV", "COLLECTIVE_INVESTMENT", "ISHR 0-3 MN") == "ETF"
+    )
+    assert classify_security_type("EFC-B", "EQUITY", "") == "PFD"
+    assert (
+        classify_security_type("OXSQH", "EQUITY", "Oxford Square 7.75% 07/31/2030 PFD")
+        == "Note"
+    )
+    assert classify_security_type("ANT", "EQUITY", "ANTHROPIC PBC A") == "Stock"
 
 
 def test_build_snapshot_includes_account_num_and_blank_cost_basis() -> None:
@@ -171,7 +190,7 @@ def test_build_snapshot_includes_account_num_and_blank_cost_basis() -> None:
     snapshot = build_snapshot(accounts)
     assert str(snapshot.combined_rows[1][0]).startswith("=IFERROR(INDEX(Accounts!")
     assert snapshot.combined_rows[1][1] == "****2222"
-    assert snapshot.combined_rows[1][4] == ""
+    assert snapshot.combined_rows[1][7] == ""
 
 
 def test_extract_existing_navs_parses_numeric_navs() -> None:
@@ -264,5 +283,5 @@ def test_build_snapshot_reuses_existing_cost_basis_for_unchanged() -> None:
         cost_basis_by_account={"99998888": {"SPY": 3500.0}},
         existing_positions={("****8888", "VTI"): (10.0, 1800.25)},
     )
-    by_symbol = {row[2]: row[4] for row in snapshot.combined_rows[1:]}
+    by_symbol = {row[2]: row[7] for row in snapshot.combined_rows[1:]}
     assert by_symbol == {"VTI": 1800.25, "SPY": 3500.0}

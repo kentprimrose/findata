@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import tempfile
 import time
 from collections.abc import Callable, Collection, Mapping
@@ -384,6 +385,85 @@ def fetch_trade_history(
                 )
         history[acct_num] = _dedupe_and_sort_transactions(collected)
     return history
+
+
+_PREFERRED_DASH_RE = re.compile(r"^([A-Z]+)-([A-Z])$")
+
+
+def to_schwab_quote_symbol(symbol: str) -> str:
+    """Convert a Schwab position symbol to its Market Data quote symbol.
+
+    Schwab's Positions API reports preferred shares as ``ROOT-X`` while the
+    Market Data API expects ``ROOT/PRX``.
+
+    Args:
+        symbol: Position symbol from Schwab's accounts endpoint.
+
+    Returns:
+        Symbol formatted for ``/marketdata/v1/quotes``.
+    """
+    cleaned = symbol.strip().upper()
+    match = _PREFERRED_DASH_RE.match(cleaned)
+    if match:
+        return f"{match.group(1)}/PR{match.group(2)}"
+    return cleaned
+
+
+def fetch_quote_metadata(
+    config: SchwabConfig,
+    symbols: Collection[str],
+    session: requests.Session | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """Fetch Schwab fundamental metrics and reference descriptions.
+
+    Args:
+        config: Schwab OAuth app configuration.
+        symbols: Iterable of ticker symbols to query.
+        session: Optional requests session for HTTP calls.
+
+    Returns:
+        Tuple of ``(fundamentals_by_symbol, descriptions_by_symbol)`` keyed by
+        the original input symbols.
+
+    Raises:
+        SchwabError: If authentication or the Market Data request fails.
+    """
+    unique = sorted({s.strip() for s in symbols if s.strip()})
+    if not unique:
+        return {}, {}
+    quote_to_orig: dict[str, list[str]] = {}
+    for orig in unique:
+        quote_to_orig.setdefault(to_schwab_quote_symbol(orig), []).append(orig)
+    client = session or requests.Session()
+    access_token = get_valid_access_token(config, session=client)
+    resp = client.get(
+        SCHWAB_QUOTES_URL,
+        params={
+            "symbols": ",".join(sorted(quote_to_orig)),
+            "fields": "quote,fundamental,reference",
+        },
+        headers={"Authorization": f"Bearer {access_token}"},
+        timeout=30,
+    )
+    if not resp.ok:
+        raise SchwabError(
+            f"Schwab market data request failed (HTTP {resp.status_code})."
+        )
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise SchwabError("Schwab market data response was not an object.")
+    fundamentals: dict[str, dict[str, Any]] = {}
+    descriptions: dict[str, str] = {}
+    for quote_sym, entry in data.items():
+        if quote_sym == "errors" or not isinstance(entry, dict):
+            continue
+        fund = dict(entry.get("fundamental") or {})
+        desc = (entry.get("reference") or {}).get("description")
+        for orig_sym in quote_to_orig.get(quote_sym, [quote_sym]):
+            fundamentals[orig_sym] = fund
+            if isinstance(desc, str) and desc:
+                descriptions[orig_sym] = desc
+    return fundamentals, descriptions
 
 
 def fetch_fundamentals(

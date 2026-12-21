@@ -16,11 +16,12 @@ from findata.holdings import (
     extract_existing_positions,
     positions_needing_cost_basis,
 )
+from findata.nav import DEFAULT_SEC_USER_AGENT, fetch_navs_with_sources
 from findata.schwab import (
     SchwabError,
     fetch_account_hashes,
     fetch_accounts_with_positions,
-    fetch_fundamentals,
+    fetch_quote_metadata,
     fetch_trade_history,
     load_schwab_config,
 )
@@ -159,7 +160,16 @@ def run(args: argparse.Namespace) -> int:
         for pos in (entry.get("securitiesAccount") or {}).get("positions") or []
     }
     log(f"Fetching Schwab dividend/fundamental data for {len(symbols)} symbols...")
-    fundamentals = fetch_fundamentals(config, symbols)
+    fundamentals, descriptions = fetch_quote_metadata(config, symbols)
+    sec_user_agent = os.environ.get("FINDATA_SEC_USER_AGENT", DEFAULT_SEC_USER_AGENT)
+    log("Fetching NAVs for CEFs (Yahoo X<SYM>X) and BDCs (SEC EDGAR)...")
+    fetched_navs, nav_types = fetch_navs_with_sources(
+        symbols,
+        descriptions,
+        sec_user_agent=sec_user_agent,
+        on_progress=log if args.verbose else None,
+    )
+    log(f"Fetched {len(fetched_navs)} NAV values.")
     needed_by_account = positions_needing_cost_basis(
         accounts,
         existing_positions,
@@ -209,6 +219,9 @@ def run(args: argparse.Namespace) -> int:
         existing_positions=existing_positions,
         fundamentals=fundamentals,
         existing_navs=existing_navs,
+        fetched_navs=fetched_navs,
+        descriptions=descriptions,
+        nav_types=nav_types,
     )
 
     if args.dry_run:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -13,13 +14,14 @@ ACCOUNTS_HEADERS: list[str] = [
 ]
 
 COMBINED_HEADERS: list[str] = [
-    "Account",
+    "Account Name",
     "Account Num",
     "Symbol",
+    "Type",
     "Quantity",
-    "Cost\nBasis",
     "Price",
     "Market\nValue",
+    "Cost\nBasis",
     "Open\nP/L",
     "Dividend\nPeriod",
     "Ex-Dividend\nDate",
@@ -28,6 +30,53 @@ COMBINED_HEADERS: list[str] = [
     "NAV",
     "Premium/\nDiscount",
 ]
+
+_MATURITY_RE = re.compile(r"\b20\d{2}\b")
+_PREFERRED_SYM_RE = re.compile(r"^[A-Z]+-[A-Z]$")
+
+
+def classify_security_type(
+    symbol: str,
+    asset_type: str,
+    description: str = "",
+    nav_type: str = "",
+) -> str:
+    """Return a brief security-type label for the ``Type`` column.
+
+    Args:
+        symbol: Ticker symbol.
+        asset_type: Schwab position ``assetType``.
+        description: Security description from Schwab reference metadata.
+        nav_type: Optional ``CEF`` or ``BDC`` classification from NAV lookup.
+
+    Returns:
+        Brief label such as ``BDC``, ``CEF``, ``ETF``, ``PFD``, ``Note``,
+        ``MF``, ``REIT``, or ``Stock``.
+    """
+    if nav_type:
+        return nav_type
+    sym = symbol.strip().upper()
+    desc = description.upper()
+    if "%" in desc and _MATURITY_RE.search(desc):
+        return "Note"
+    if _PREFERRED_SYM_RE.match(sym) or any(
+        tok in desc for tok in ("PFD", "PRF", "PREF")
+    ):
+        return "PFD"
+    if "BDC" in desc:
+        return "BDC"
+    if "REIT" in desc:
+        return "REIT"
+    if asset_type == "COLLECTIVE_INVESTMENT":
+        return "CEF" if "TRUST" in desc else "ETF"
+    if asset_type == "MUTUAL_FUND":
+        return "MF"
+    if asset_type == "OPTION":
+        return "Opt"
+    if asset_type == "EQUITY":
+        return "Stock"
+    return ""
+
 
 DIVIDEND_FREQ_LABELS: dict[int, str] = {
     1: "Annual",
@@ -359,9 +408,13 @@ def _position_row(
     existing_positions: Mapping[tuple[str, str], tuple[float, float | None]],
     fundamentals: Mapping[str, Mapping[str, Any]],
     existing_navs: Mapping[tuple[str, str], float],
+    fetched_navs: Mapping[str, float],
+    descriptions: Mapping[str, str],
+    nav_types: Mapping[str, str],
 ) -> list[CellValue]:
     instrument = position.get("instrument") or {}
     symbol = str(instrument.get("symbol") or "")
+    asset_type = str(instrument.get("assetType") or "")
     qty = _position_qty(position)
     if symbol in cost_basis_map:
         cost_basis: float | str = cost_basis_map[symbol]
@@ -377,16 +430,29 @@ def _position_row(
     div_period, ex_date, pay_date, div_pct = _dividend_fields(
         fundamentals.get(symbol, {})
     )
-    nav: float | str = existing_navs.get((account_label, symbol), "")
+    sym_upper = symbol.upper()
+    if sym_upper in fetched_navs:
+        nav: float | str = fetched_navs[sym_upper]
+    else:
+        nav = existing_navs.get((account_label, symbol), "")
+
+    sec_desc = descriptions.get(symbol) or str(instrument.get("description") or "")
+    sec_type = classify_security_type(
+        symbol,
+        asset_type,
+        description=sec_desc,
+        nav_type=nav_types.get(sym_upper, ""),
+    )
 
     return [
         "",  # Filled with =INDEX/MATCH lookup into Accounts once row index is known.
         account_label,
         symbol,
+        sec_type,
         qty,
-        cost_basis,
         "",  # Filled with =GOOGLEFINANCE formula once row index is known.
-        _number(position.get("marketValue")),
+        "",  # Filled with =Quantity*Price formula once row index is known.
+        cost_basis,
         _number(position.get("longOpenProfitLoss")),
         div_period,
         ex_date,
@@ -407,6 +473,9 @@ def build_snapshot(
     | None = None,
     fundamentals: Mapping[str, Mapping[str, Any]] | None = None,
     existing_navs: Mapping[tuple[str, str], float] | None = None,
+    fetched_navs: Mapping[str, float] | None = None,
+    descriptions: Mapping[str, str] | None = None,
+    nav_types: Mapping[str, str] | None = None,
 ) -> PortfolioSnapshot:
     """Convert raw Schwab account payloads into Accounts and Combined tables.
 
@@ -421,6 +490,9 @@ def build_snapshot(
         fundamentals: Optional mapping of symbol to Schwab fundamental dict.
         existing_navs: Optional prior ``(account_num, symbol) -> nav`` values
             preserved when NAV is not supplied by an API.
+        fetched_navs: Optional mapping of uppercase symbol to freshly fetched NAV.
+        descriptions: Optional mapping of symbol to security description.
+        nav_types: Optional mapping of uppercase symbol to ``CEF`` or ``BDC``.
 
     Returns:
         Portfolio snapshot containing headered Accounts and Combined rows.
@@ -430,6 +502,9 @@ def build_snapshot(
     existing = existing_positions or {}
     fund_lookup = fundamentals or {}
     nav_lookup = existing_navs or {}
+    fetched_nav_lookup = fetched_navs or {}
+    desc_lookup = descriptions or {}
+    nav_type_lookup = nav_types or {}
     account_data: list[list[CellValue]] = []
     combined_data: list[list[CellValue]] = []
 
@@ -454,6 +529,9 @@ def build_snapshot(
                     existing,
                     fund_lookup,
                     nav_lookup,
+                    fetched_nav_lookup,
+                    desc_lookup,
+                    nav_type_lookup,
                 )
             )
 
@@ -466,9 +544,10 @@ def build_snapshot(
             f'=IFERROR(INDEX(Accounts!$C$2:$C,MATCH(B{idx},Accounts!$A$2:$A,0)),"")'
         )
         row[5] = f'=IFERROR(GOOGLEFINANCE(C{idx},"price"),"")'
-        row[13] = (
-            f"=IF(AND(ISNUMBER(F{idx}),ISNUMBER(M{idx}),M{idx}>0),"
-            f'(F{idx}-M{idx})/M{idx},"")'
+        row[6] = f'=IF(AND(ISNUMBER(E{idx}),ISNUMBER(F{idx})),E{idx}*F{idx},"")'
+        row[14] = (
+            f"=IF(AND(ISNUMBER(F{idx}),ISNUMBER(N{idx}),N{idx}>0),"
+            f'(F{idx}-N{idx})/N{idx},"")'
         )
 
     return PortfolioSnapshot(

@@ -14,6 +14,7 @@ from findata.schwab import (
     SchwabError,
     get_valid_access_token,
     load_schwab_config,
+    to_schwab_quote_symbol,
 )
 
 
@@ -111,3 +112,10 @@ def test_get_valid_access_token_refreshes_expired_token(tmp_path: Path) -> None:
     assert saved["access_token"] == "new"
     assert saved["refresh_token"] == "old-ref"
     assert saved["obtained_at"] == 2700
+
+
+def test_to_schwab_quote_symbol_maps_preferred_shares() -> None:
+    """Preferred symbols ROOT-X are translated to Schwab Market Data ROOT/PRX."""
+    assert to_schwab_quote_symbol("RITM-D") == "RITM/PRD"
+    assert to_schwab_quote_symbol("EFC-B") == "EFC/PRB"
+    assert to_schwab_quote_symbol("BBN") == "BBN"
