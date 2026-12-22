@@ -41,6 +41,8 @@ from findata.universe import UNIVERSE_TAB_NAME
 
 DEFAULT_REPORTS_DIR = "~/.local/state/findata/reports"
 DEFAULT_SKILL_DIR = "~/.gemini/antigravity-cli/skills/investment-committee"
+DEFAULT_AGY_MODEL = "gemini-4-neon-high"
+DEFAULT_AGY_EFFORT = "high"
 DEFAULT_CHROME_PATHS: tuple[str, ...] = (
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -462,8 +464,8 @@ def run_agy_committee(
     prompt: str,
     *,
     agy_bin: str,
-    model: str | None = None,
-    effort: str = "medium",
+    model: str | None = DEFAULT_AGY_MODEL,
+    effort: str = DEFAULT_AGY_EFFORT,
     timeout_seconds: int = 600,
     on_progress: Callable[[str], None] | None = None,
 ) -> str:
@@ -631,14 +633,14 @@ def _build_advise_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--model",
-        default="",
-        help="Optional explicit agy model ID (defaults to agy's configured model).",
+        default=os.environ.get("FINDATA_AGY_MODEL", DEFAULT_AGY_MODEL),
+        help=f"agy model ID (default: {DEFAULT_AGY_MODEL}).",
     )
     parser.add_argument(
         "--effort",
-        default="medium",
+        default=os.environ.get("FINDATA_AGY_EFFORT", DEFAULT_AGY_EFFORT),
         choices=("low", "medium", "high", "xhigh"),
-        help="agy reasoning effort level (default: medium).",
+        help=f"agy reasoning effort level (default: {DEFAULT_AGY_EFFORT}).",
     )
     parser.add_argument(
         "--timeout",

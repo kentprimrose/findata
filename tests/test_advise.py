@@ -44,12 +44,20 @@ class _FakeSession:
         return self._resp
 
 
-def test_advise_parser_verbose_defaults_off_and_supports_flag() -> None:
-    """Verbose mode is off by default and enabled via --verbose / -v."""
+def test_advise_parser_defaults_and_overrides() -> None:
+    """Verbose defaults off; model/effort default to gemini-4-neon-high / high."""
     parser = _build_advise_parser()
-    assert parser.parse_args([]).verbose is False
+    defaults = parser.parse_args([])
+    assert defaults.verbose is False
+    assert defaults.model == "gemini-4-neon-high"
+    assert defaults.effort == "high"
     assert parser.parse_args(["--verbose"]).verbose is True
     assert parser.parse_args(["-v"]).verbose is True
+    overridden = parser.parse_args(
+        ["--model", "claude-opus-5-5-high", "--effort", "medium"]
+    )
+    assert overridden.model == "claude-opus-5-5-high"
+    assert overridden.effort == "medium"
 
 
 def test_format_agy_stream_event_emits_compact_milestones_and_skips_deltas() -> None:

@@ -103,7 +103,7 @@ End-to-end automated Investment Committee runner:
 ./scripts/run-investment-committee.sh --verbose
 
 # Targeted run without re-running load-holdings or uploading:
-./scripts/run-investment-committee.sh --skip-load --symbols BXSL,TSLX --effort medium --skip-upload --verbose
+./scripts/run-investment-committee.sh --skip-load --symbols BXSL,TSLX --skip-upload --verbose
 ```
 
 Key flags:
@@ -111,7 +111,7 @@ Key flags:
 - `--symbols SYMS` — Explicit comma-separated tickers (defaults to all held non-`SGOV` positions + `--top-triggers`).
 - `--top-triggers N` — Unheld `BUY TRIGGER` candidates to include when `--symbols` is omitted (default: `3`).
 - `--skip-load` — Skip running `./scripts/load-holdings.sh` before analysis.
-- `--model MODEL` / `--effort {low,medium,high,xhigh}` — Override `agy` model and reasoning effort (default effort: `medium`).
+- `--model MODEL` / `--effort {low,medium,high,xhigh}` — Override `agy` model and reasoning effort (defaults: `gemini-4-neon-high` and `high`).
 - `--timeout SECONDS` — Timeout for the `agy` run (default: `600`).
 - `--drive-folder-id ID` — Target Google Drive folder ID (default: `1O6vqoHkUhHUG57EEjL5WkxR7yF1UluX2`).
 - `--skip-upload` — Archive Markdown and PDF locally without uploading to Google Drive.
