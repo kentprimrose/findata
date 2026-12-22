@@ -19,19 +19,46 @@ def test_quote_appears_in_source_normalizes_punctuation_and_case() -> None:
     assert not quote_appears_in_source("short", src)
 
 
-def test_extract_relevant_excerpts_includes_8k_and_mda_windows() -> None:
-    """Bundles 8-K highlights with MD&A windows (skipping SOI before Item 2)."""
+def test_extract_relevant_excerpts_includes_8k_notes_mda_and_10k_fallback() -> None:
+    """Bundles 8-K, Notes waivers, late-MD&A ratings (ignoring cross-refs), and 10-K."""
+    soi_padding = "SOI noise non-accrual first-lien " * 250
+    notes = (
+        "Notes to Consolidated Financial Statements Note 1 Organization "
+        + ("Note 2 Significant Accounting Policies summary text. " * 15)
+        + "Note 3 Related Party Transactions: "
+        "Management fee waivers were $105 thousand for Q3 2026. "
+    )
+    mda_body = (
+        "Item 2. Management's Discussion and Analysi s of Financial Condition "
+        "Our non-accrual investments were 1.2% of fair value. "
+        + ("filler narrative " * 300)
+        + "Our internal investment rating system uses a five-level numeric scale: "
+        "Ratings 3-5 represented 4.8% vs 5.1% prior quarter. "
+        "For details see Item 2. Management's Discussion and Analysis."
+    )
+    tenk_text = (
+        ("Annual boilerplate " * 300)
+        + "The Company generated undistributed ordinary taxable income "
+        "of $0.92 per share."
+    )
     excerpts = extract_relevant_excerpts(
         "Q3 2026 highlights: spillover of $0.45 per share.",
         "Table of Contents Item 2. Management's Discussion and Analysis "
-        + "SOI noise non-accrual " * 30
-        + "Item 2. Management's Discussion and Analysis of Financial Condition "
-        + "Our non-accrual investments were 1.2% of fair value.",
+        + soi_padding
+        + notes
+        + mda_body,
+        tenk_text,
     )
     assert "8-K EARNINGS RELEASE" in excerpts
     assert "spillover of $0.45 per share" in excerpts
     assert "10-Q / 10-K MD&A EXCERPTS" in excerpts
     assert "1.2% of fair value" in excerpts
+    assert "INTERNAL RISK RATINGS / WATCHLIST" in excerpts
+    assert "Ratings 3-5 represented 4.8% vs 5.1%" in excerpts
+    assert "NOTES & MD&A: FEE WAIVERS" in excerpts
+    assert "$105 thousand" in excerpts
+    assert "PRIOR 10-K TAX / SPILLOVER NOTE" in excerpts
+    assert "$0.92 per share" in excerpts
     assert "SOI noise" not in excerpts
 
 

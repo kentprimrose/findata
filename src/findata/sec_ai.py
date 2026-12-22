@@ -22,34 +22,61 @@ from findata.sec_bdc import (
     _strip_html,
 )
 
-AI_CACHE_VERSION = "ai-v2"
+AI_CACHE_VERSION = "ai-v3"
 DEFAULT_AGY_BIN = "/Users/kent/.zsh/bin/agy"
 
-_EXCERPT_KEYWORDS: tuple[str, ...] = (
+_CORE_KEYWORDS: tuple[str, ...] = (
     "non-accrual",
     "nonaccrual",
     "first lien",
     "first-lien",
     "paid-in-kind",
     "pik",
-    "fee waiver",
-    "waived",
-    "incentive fee",
-    "spillover",
-    "undistributed",
-    "excise tax",
+    "portfolio companies",
+    "dividend payable",
+    "distribution payable",
+)
+
+_WATCHLIST_KEYWORDS: tuple[str, ...] = (
     "risk rating",
     "internal rating",
     "investment rating",
     "performance rating",
-    "credit quality",
+    "rating system",
+    "five-level",
+    "scale of 1 to",
     "grade 3",
     "category 3",
     "rating 3",
     "rating 4",
-    "portfolio companies",
-    "dividend payable",
-    "distribution payable",
+    "credit rating",
+    "non-performing",
+)
+
+_WAIVER_KEYWORDS: tuple[str, ...] = (
+    "fee waiver",
+    "fee waivers",
+    "management fee waived",
+    "incentive fee waived",
+    "net of fee waivers",
+    "waived",
+    "voluntarily waive",
+)
+
+_SPILLOVER_KEYWORDS: tuple[str, ...] = (
+    "spillover",
+    "undistributed taxable",
+    "undistributed ordinary",
+    "distributable ordinary income",
+    "excise tax",
+    "carried forward",
+)
+
+_TENK_SPILLOVER_KEYWORDS: tuple[str, ...] = (
+    "spillover",
+    "undistributed ordinary",
+    "undistributed taxable",
+    "distributable ordinary income",
 )
 
 _EX99_NAME_RE = re.compile(
@@ -58,7 +85,12 @@ _EX99_NAME_RE = re.compile(
 )
 
 _MDA_START_RE = re.compile(
-    r"item\s+2\.?\s+management.{0,12}discussion\s+and\s+analysis",
+    r"item\s+2\.?\s+management.{0,20}discussion",
+    re.IGNORECASE,
+)
+
+_CROSS_REF_PREFIX_RE = re.compile(
+    r"(?:see|in|under|refer\s+to|pursuant\s+to|described\s+in)\s+$",
     re.IGNORECASE,
 )
 
@@ -136,29 +168,58 @@ def quote_appears_in_source(quote: str | None, source_text: str) -> bool:
     return norm_quote in _normalize_for_quote_check(source_text)
 
 
+def _find_mda_offset(text_10q: str) -> int:
+    """Return the character offset of the real Item 2 (MD&A) heading, or 0."""
+    n = len(text_10q)
+    if n == 0:
+        return 0
+    valid_positions: list[int] = []
+    for match in _MDA_START_RE.finditer(text_10q):
+        pos = match.start()
+        prefix = text_10q[max(0, pos - 24) : pos]
+        if _CROSS_REF_PREFIX_RE.search(prefix):
+            continue
+        if pos <= int(n * 0.96):
+            valid_positions.append(pos)
+    if not valid_positions:
+        return 0
+    # Prefer the last non-cross-reference heading (skips TOC entry).
+    return valid_positions[-1]
+
+
 def _slice_mda_section(text_10q: str) -> str:
     """Return the 10-Q starting at Item 2 (MD&A) to skip the SOI & TOC."""
-    matches = list(_MDA_START_RE.finditer(text_10q))
-    if not matches:
-        return text_10q
-    # The last occurrence skips the Table of Contents entry.
-    pos = matches[-1].start()
-    if pos > len(text_10q) * 0.9:
-        return text_10q
-    return text_10q[pos:]
+    pos = _find_mda_offset(text_10q)
+    return text_10q[pos:] if pos > 0 else text_10q
 
 
-def _keyword_windows(text: str, max_chars: int) -> str:
+def _slice_notes_and_mda(text_10q: str) -> str:
+    """Return financial statements, Notes, and MD&A, skipping Inline XBRL headers."""
+    n = len(text_10q)
+    if n == 0:
+        return ""
+    return text_10q[int(n * 0.25) :] if n > 4000 else text_10q
+
+
+def _keyword_windows(
+    text: str,
+    keywords: tuple[str, ...],
+    max_chars: int,
+    *,
+    before: int = 350,
+    after: int = 900,
+    max_hits_per_kw: int = 5,
+) -> str:
     lower = text.lower()
     spans: list[tuple[int, int]] = []
-    for kw in _EXCERPT_KEYWORDS:
+    for kw in keywords:
         start_pos = 0
-        for _ in range(5):
+        for _ in range(max_hits_per_kw):
             idx = lower.find(kw, start_pos)
             if idx == -1:
                 break
-            spans.append((max(0, idx - 400), min(len(text), idx + 900)))
-            start_pos = idx + 900
+            spans.append((max(0, idx - before), min(len(text), idx + after)))
+            start_pos = idx + max(after, len(kw))
     spans.sort()
     merged: list[tuple[int, int]] = []
     for s, e in spans:
@@ -181,17 +242,23 @@ def _keyword_windows(text: str, max_chars: int) -> str:
 def extract_relevant_excerpts(
     text_8k: str,
     text_10q: str,
+    text_10k: str = "",
     *,
-    max_8k_chars: int = 45000,
-    max_10q_chars: int = 32000,
+    max_8k_chars: int = 48000,
+    max_10q_chars: int = 44000,
 ) -> str:
-    """Build a bounded, high-signal excerpt bundle from 8-K exhibits and 10-Q MD&A.
+    """Build per-topic budgeted excerpts from 8-K, 10-Q Notes/MD&A, and 10-K Tax Note.
+
+    Separates core portfolio stats, internal risk ratings, fee waivers, and
+    spillover/tax disclosures into dedicated budgets so late-filing rating tables
+    and Item 1 financial statement footnotes are never crowded out.
 
     Args:
-        text_8k: Plain text of the Item 2.02 8-K Exhibit 99.1/99.2 releases.
+        text_8k: Plain text of Item 2.02 8-K Exhibit 99.1/99.2 releases (HTML/PDF).
         text_10q: Plain text of the latest 10-Q/10-K filing.
+        text_10k: Optional plain text of the latest 10-K for annual Tax Note fallback.
         max_8k_chars: Maximum characters kept from the 8-K releases.
-        max_10q_chars: Maximum characters kept from MD&A keyword windows.
+        max_10q_chars: Total character budget across 10-Q per-topic sections.
 
     Returns:
         Combined excerpt text suitable for an extraction prompt.
@@ -203,9 +270,75 @@ def extract_relevant_excerpts(
         )
     if text_10q:
         mda_text = _slice_mda_section(text_10q)
-        windows = _keyword_windows(mda_text, max_10q_chars)
-        if windows:
-            parts.append("=== 10-Q / 10-K MD&A EXCERPTS ===\n" + windows)
+        notes_and_mda = _slice_notes_and_mda(text_10q)
+        core_budget = int(max_10q_chars * 0.36)
+        watch_budget = int(max_10q_chars * 0.24)
+        waiver_budget = int(max_10q_chars * 0.22)
+        spill_budget = max(
+            max_10q_chars - core_budget - watch_budget - waiver_budget, 0
+        )
+
+        sections = [
+            (
+                "=== 10-Q / 10-K MD&A EXCERPTS ===",
+                _keyword_windows(
+                    mda_text, _CORE_KEYWORDS, core_budget, before=350, after=850
+                ),
+            ),
+            (
+                "=== 10-Q / 10-K INTERNAL RISK RATINGS / WATCHLIST ===",
+                _keyword_windows(
+                    mda_text,
+                    _WATCHLIST_KEYWORDS,
+                    watch_budget,
+                    before=300,
+                    after=2200,
+                    max_hits_per_kw=5,
+                ),
+            ),
+            (
+                "=== 10-Q / 10-K NOTES & MD&A: FEE WAIVERS ===",
+                _keyword_windows(
+                    notes_and_mda,
+                    _WAIVER_KEYWORDS,
+                    waiver_budget,
+                    before=350,
+                    after=950,
+                    max_hits_per_kw=6,
+                ),
+            ),
+            (
+                "=== 10-Q / 10-K NOTES & MD&A: UTI / SPILLOVER ===",
+                _keyword_windows(
+                    notes_and_mda,
+                    _SPILLOVER_KEYWORDS,
+                    spill_budget,
+                    before=350,
+                    after=950,
+                    max_hits_per_kw=5,
+                ),
+            ),
+        ]
+        for heading, content in sections:
+            if content:
+                parts.append(f"{heading}\n{content}")
+
+    if text_10k:
+        cutoff = int(len(text_10k) * 0.45)
+        back_half = text_10k[cutoff:] if len(text_10k) > 4000 else text_10k
+        tenk_spill = _keyword_windows(
+            back_half,
+            _TENK_SPILLOVER_KEYWORDS,
+            6000,
+            before=350,
+            after=1100,
+            max_hits_per_kw=4,
+        )
+        if tenk_spill:
+            parts.append(
+                "=== PRIOR 10-K TAX / SPILLOVER NOTE (ANNUAL FALLBACK) ===\n"
+                + tenk_spill
+            )
     return "\n\n".join(parts)
 
 
@@ -338,12 +471,15 @@ def _build_extraction_prompt(symbol: str, excerpts: str) -> str:
         "investment income for the most recent quarter (compute from stated dollars "
         "only if both PIK and total investment income are explicitly quoted).\n"
         "- fee_waivers_text: concise summary of management/incentive fee waivers for "
-        'the most recent quarter (e.g. "$0 (None)" or "$1.2M waived").\n'
+        'the most recent quarter from Notes or MD&A (e.g. "$0 (None)", "$105K waived", '
+        'or "$1.2M waived"). Include $0 / none if explicitly stated.\n'
         "- uti_spillover_per_share: undistributed taxable income / spillover in USD "
-        "per share (e.g. 0.35).\n"
-        "- watchlist_trend: concise summary of internal risk ratings 3-5 (or lower "
-        'ratings) vs prior quarter (e.g. "Stable (5.1% vs 5.0%)" or '
-        '"Ratings 3-5: 4.2%").\n'
+        "per share (e.g. 0.35). Prefer the most recent 8-K/10-Q figure; if absent, "
+        "use the prior 10-K Tax Note per-share figure if explicitly stated.\n"
+        "- watchlist_trend: concise summary of internal risk/performance ratings "
+        "for the lower/watchlist tiers (ratings 3-5, or 3-4 on a 4-point scale) vs "
+        'prior period from the rating table (e.g. "Stable (5.1% vs 5.0%)" or '
+        '"Ratings 3-5: 4.2% vs 3.8%").\n'
         "- dividend_pay_date: most recently declared regular quarterly dividend "
         "payment date in YYYY-MM-DD format.\n"
         "- Every *_quote MUST be a short verbatim substring copied directly from the "
@@ -407,16 +543,49 @@ def run_agy_extraction(
     return None
 
 
+def _extract_pdf_text(raw_bytes: bytes) -> str:
+    """Extract plain text from a PDF byte buffer via ``pdftotext`` if available."""
+    pdftotext_bin = shutil.which("pdftotext")
+    if not pdftotext_bin or not raw_bytes:
+        return ""
+    try:
+        proc = subprocess.run(
+            [pdftotext_bin, "-", "-"],
+            input=raw_bytes,
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+    except OSError, subprocess.SubprocessError:
+        return ""
+    if proc.returncode != 0 or not proc.stdout:
+        return ""
+    text = proc.stdout.decode("utf-8", errors="ignore")
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def _find_latest_filings(
     recent: Mapping[str, Any],
-) -> tuple[tuple[str, str, str, str] | None, tuple[str, str] | None]:
+) -> tuple[
+    tuple[str, str, str, str] | None,
+    tuple[str, str, str, str] | None,
+    tuple[str, str] | None,
+]:
     f10q: tuple[str, str, str, str] | None = None
+    f10k: tuple[str, str, str, str] | None = None
     f8k: tuple[str, str] | None = None
     forms = recent.get("form") or []
     items_list = recent.get("items") or []
     for i, form in enumerate(forms):
         if f10q is None and form in ("10-Q", "10-K"):
             f10q = (
+                str(form),
+                str(recent["accessionNumber"][i]),
+                str(recent["primaryDocument"][i]),
+                str(recent["filingDate"][i]),
+            )
+        if f10k is None and form == "10-K":
+            f10k = (
                 str(form),
                 str(recent["accessionNumber"][i]),
                 str(recent["primaryDocument"][i]),
@@ -429,9 +598,27 @@ def _find_latest_filings(
                     str(recent["accessionNumber"][i]),
                     str(recent["filingDate"][i]),
                 )
-        if f10q is not None and f8k is not None:
+        if f10q is not None and f10k is not None and f8k is not None:
             break
-    return f10q, f8k
+    if f10q is not None and f10k is not None and f10q[1] == f10k[1]:
+        f10k = None
+    return f10q, f10k, f8k
+
+
+def _rank_8k_exhibits(items: list[Any]) -> list[str]:
+    candidates: list[tuple[int, int, str]] = []
+    for item in items:
+        name = str(item.get("name") or "")
+        low = name.lower()
+        if not low.endswith((".htm", ".html", ".pdf")) or "index" in low:
+            continue
+        if re.match(r"^r\d+\.htm", low):
+            continue
+        size = int(item.get("size") or 0)
+        priority = 1 if _EX99_NAME_RE.search(name) else 0
+        candidates.append((priority, size, name))
+    candidates.sort(reverse=True)
+    return [doc_name for _, _, doc_name in candidates[:2]]
 
 
 def _fetch_8k_exhibit_text(
@@ -451,40 +638,32 @@ def _fetch_8k_exhibit_text(
     if not idx_resp.ok:
         return ""
     items = (idx_resp.json().get("directory") or {}).get("item") or []
-    candidates: list[tuple[int, int, str]] = []
-    for item in items:
-        name = str(item.get("name") or "")
-        low = name.lower()
-        if not low.endswith((".htm", ".html")) or "index" in low:
-            continue
-        if re.match(r"^r\d+\.htm", low):
-            continue
-        size = int(item.get("size") or 0)
-        priority = 1 if _EX99_NAME_RE.search(name) else 0
-        candidates.append((priority, size, name))
-    if not candidates:
-        return ""
-    candidates.sort(reverse=True)
-    # Include up to 2 Exhibit 99.x HTML/text documents (e.g., 99.1 release + 99.2 supp).
     exhibit_texts: list[str] = []
-    for _, _, doc_name in candidates[:2]:
+    for doc_name in _rank_8k_exhibits(items):
         url = SEC_ARCHIVE_URL.format(cik_int=int(cik), acc=acc_nodash, doc=doc_name)
         try:
             resp = client.get(url, headers=headers, timeout=25)
         except requests.RequestException:
             continue
-        if resp.ok:
-            exhibit_texts.append(_strip_html(resp.text))
+        if not resp.ok:
+            continue
+        extracted = (
+            _extract_pdf_text(resp.content)
+            if doc_name.lower().endswith(".pdf")
+            else _strip_html(resp.text)
+        )
+        if extracted:
+            exhibit_texts.append(extracted)
     return "\n\n".join(exhibit_texts)
 
 
-def _fetch_10q_text(
+def _fetch_filing_text(
     cik: str,
-    f10q: tuple[str, str, str, str],
+    filing: tuple[str, str, str, str],
     headers: Mapping[str, str],
     client: requests.Session,
 ) -> str:
-    _, acc, doc, _ = f10q
+    _, acc, doc, _ = filing
     url = SEC_ARCHIVE_URL.format(cik_int=int(cik), acc=acc.replace("-", ""), doc=doc)
     try:
         resp = client.get(url, headers=headers, timeout=30)
@@ -523,14 +702,15 @@ def _extract_single_bdc_ai(
     recent = _fetch_recent_submissions(cik, headers, client)
     if recent is None:
         return {}
-    f10q, f8k = _find_latest_filings(recent)
+    f10q, f10k, f8k = _find_latest_filings(recent)
     if f10q is None and f8k is None:
         return {}
 
     acc_10q = f10q[1] if f10q else "none"
+    acc_10k = f10k[1] if f10k else "none"
     acc_8k = f8k[0] if f8k else "none"
     fdate = (f8k[1] if f8k else "") or (f10q[3] if f10q else "")
-    cache_key = f"{AI_CACHE_VERSION}:{acc_10q}:{acc_8k}"
+    cache_key = f"{AI_CACHE_VERSION}:{acc_10q}:{acc_10k}:{acc_8k}"
     cached = cache.get(cik, cache_key)
     if cached is not None:
         if on_progress:
@@ -540,10 +720,13 @@ def _extract_single_bdc_ai(
         }
 
     if on_progress:
-        on_progress(f"  Running agy AI extraction on {sym} 10-Q + 8-K ({fdate})...")
+        on_progress(
+            f"  Running agy AI extraction on {sym} 10-Q/10-K + 8-K ({fdate})..."
+        )
     text_8k = _fetch_8k_exhibit_text(cik, acc_8k, headers, client) if f8k else ""
-    text_10q = _fetch_10q_text(cik, f10q, headers, client) if f10q else ""
-    excerpts = extract_relevant_excerpts(text_8k, text_10q)
+    text_10q = _fetch_filing_text(cik, f10q, headers, client) if f10q else ""
+    text_10k = _fetch_filing_text(cik, f10k, headers, client) if f10k else ""
+    excerpts = extract_relevant_excerpts(text_8k, text_10q, text_10k)
     if not excerpts:
         return {}
 
