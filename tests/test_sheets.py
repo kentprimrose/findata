@@ -262,7 +262,7 @@ def test_update_summary_tab_writes_range_and_formats_new_sheet() -> None:
     client = SheetsClient("sheet-id", "token", session=cast(requests.Session, session))
     rows = [
         ["Metric", "Value", "Notes"],
-        ["Total Portfolio Value", "=SUM(Combined!$G$2:$G)+B5", "Total MV + Cash"],
+        ["Total Portfolio Value", "=SUM(Combined!$G$2:$G)", "Total MV + Cash"],
         [
             "Projected Annual Income",
             "=SUMPRODUCT(Combined!$G$2:$G,Combined!$L$2:$L)",
@@ -270,16 +270,12 @@ def test_update_summary_tab_writes_range_and_formats_new_sheet() -> None:
         ],
         ["Current Effective Rate-of-Return", "=IF(B2>0,B3/B2,0)", "Yield"],
         ["Combined Cash Balance", "=SUM(Accounts!$D$2:$D)", "Cash"],
-        ["", "", ""],
-        ["Cash Balance by Account", "Cash Balance", "Account"],
-        ["Roth IRA Kent", "=IFERROR(INDEX(Accounts!$D$2:$D,1),0)", "****1820"],
-        ["Combined", "=SUM(B8:B8)", "Total"],
     ]
     updated = client.update_summary_tab("Summary", rows, format_sheet=True)
     assert updated == 12
-    # Must use PUT to A1:C9 (no :clear call so user rows below stay intact).
+    # Must use PUT to A1:C5 (no :clear call so user rows below stay intact).
     assert session.calls[0][0] == "PUT"
-    assert "A1%3AC9" in session.calls[0][1]
+    assert "A1%3AC5" in session.calls[0][1]
     assert session.calls[0][2]["params"] == {"valueInputOption": "USER_ENTERED"}
     # batchUpdate includes number formats, column trim D-Z, freeze row 1, and widths.
     method, url, kwargs = session.calls[-1]

@@ -159,7 +159,6 @@ def build_summary_rows(
     combined_tab: str = "Combined",
     *,
     accounts_tab: str = "Accounts",
-    account_rows: Sequence[Sequence[CellValue]] | None = None,
 ) -> list[list[CellValue]]:
     """Build live-formula rows for the ``Summary`` portfolio overview tab.
 
@@ -170,19 +169,16 @@ def build_summary_rows(
     Args:
         combined_tab: Name of the combined holdings tab.
         accounts_tab: Name of the accounts tab holding per-account cash balances.
-        account_rows: Optional ``Accounts`` rows (including header row) used to
-            populate the per-account Cash Balance breakdown table.
 
     Returns:
-        Header row followed by portfolio summary metrics and optional per-account
-        cash balance table.
+        Header row followed by portfolio summary metric rows.
     """
     c_ref = f"'{combined_tab}'" if " " in combined_tab else combined_tab
     a_ref = f"'{accounts_tab}'" if " " in accounts_tab else accounts_tab
     mv_col = f"{c_ref}!$G$2:$G"
     div_col = f"{c_ref}!$L$2:$L"
     cash_col = f"{a_ref}!$D$2:$D"
-    rows: list[list[CellValue]] = [
+    return [
         list(SUMMARY_HEADERS),
         [
             "Total Portfolio Value",
@@ -208,36 +204,6 @@ def build_summary_rows(
             f"Total uninvested cash across all accounts ({accounts_tab})",
         ],
     ]
-
-    if account_rows and len(account_rows) > 1:
-        entries: list[tuple[str, str]] = []
-        for r in account_rows[1:]:
-            if not r:
-                continue
-            acct_num = str(r[0]).strip()
-            acct_name = str(r[2]).strip() if len(r) > 2 else ""
-            if acct_num:
-                entries.append((acct_name or acct_num, acct_num))
-        entries.sort(key=lambda item: (item[0].upper(), item[1]))
-        if entries:
-            rows.append(["", "", ""])
-            rows.append(["Cash Balance by Account", "Cash Balance", "Account"])
-            first_data_row = len(rows) + 1
-            for display_name, acct_num in entries:
-                formula = (
-                    f'=IFERROR(INDEX({cash_col},MATCH("{acct_num}",'
-                    f"{a_ref}!$A$2:$A,0)),0)"
-                )
-                rows.append([display_name, formula, acct_num])
-            last_data_row = len(rows)
-            rows.append(
-                [
-                    "Combined",
-                    f"=SUM(B{first_data_row}:B{last_data_row})",
-                    "Total cash balance across all accounts",
-                ]
-            )
-    return rows
 
 
 def build_buy_sell_formula(row_idx: int) -> str:

@@ -1027,65 +1027,6 @@ class SheetsClient:
                     }
                 }
             )
-        if row_count >= 8:
-            # Subheader row (index 6), account cash rows (7..row_count-1), bold total.
-            reqs.extend(
-                [
-                    {
-                        "repeatCell": {
-                            "range": {
-                                "sheetId": sheet_id,
-                                "startRowIndex": 6,
-                                "endRowIndex": 7,
-                                "startColumnIndex": 0,
-                                "endColumnIndex": 3,
-                            },
-                            "cell": {
-                                "userEnteredFormat": {
-                                    "textFormat": {"bold": True},
-                                    "backgroundColor": {
-                                        "red": 0.933,
-                                        "green": 0.953,
-                                        "blue": 0.973,
-                                    },
-                                }
-                            },
-                            "fields": (
-                                "userEnteredFormat.textFormat.bold,"
-                                "userEnteredFormat.backgroundColor"
-                            ),
-                        }
-                    },
-                    {
-                        "repeatCell": {
-                            "range": {
-                                "sheetId": sheet_id,
-                                "startRowIndex": 7,
-                                "endRowIndex": row_count,
-                                "startColumnIndex": 1,
-                                "endColumnIndex": 2,
-                            },
-                            "cell": {"userEnteredFormat": currency_fmt},
-                            "fields": "userEnteredFormat.numberFormat",
-                        }
-                    },
-                    {
-                        "repeatCell": {
-                            "range": {
-                                "sheetId": sheet_id,
-                                "startRowIndex": row_count - 1,
-                                "endRowIndex": row_count,
-                                "startColumnIndex": 0,
-                                "endColumnIndex": 3,
-                            },
-                            "cell": {
-                                "userEnteredFormat": {"textFormat": {"bold": True}}
-                            },
-                            "fields": "userEnteredFormat.textFormat.bold",
-                        }
-                    },
-                ]
-            )
         if not full_layout:
             return reqs
         if col_count > 3:

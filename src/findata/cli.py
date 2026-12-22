@@ -745,11 +745,7 @@ def run(args: argparse.Namespace) -> int:
     sheets.format_currency_column(ACCOUNTS_TAB, 3)
     sheets.update_summary_tab(
         SUMMARY_TAB_NAME,
-        build_summary_rows(
-            COMBINED_TAB,
-            accounts_tab=ACCOUNTS_TAB,
-            account_rows=snapshot.account_rows,
-        ),
+        build_summary_rows(COMBINED_TAB, accounts_tab=ACCOUNTS_TAB),
         format_sheet=summary_created,
     )
     combined_cells = sheets.replace_tab_values(

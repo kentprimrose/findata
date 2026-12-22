@@ -348,15 +348,11 @@ def test_build_snapshot_reuses_existing_cost_basis_for_unchanged() -> None:
 
 
 def test_build_summary_rows_uses_live_combined_formulas() -> None:
-    """Summary tab includes portfolio metrics and per-account + combined cash."""
+    """Summary tab includes Total Value, Projected Income, RoR, and Combined Cash."""
     from findata.holdings import SUMMARY_HEADERS, build_summary_rows
 
-    acct_rows = [
-        ACCOUNTS_HEADERS,
-        ["****9860", "MARGIN", "Trad IRA Lisa", 76.0],
-        ["****1820", "MARGIN", "Roth IRA Kent", 29.01],
-    ]
-    rows = build_summary_rows(account_rows=acct_rows)
+    rows = build_summary_rows()
+    assert len(rows) == 5
     assert rows[0] == SUMMARY_HEADERS
     assert rows[1][0] == "Total Portfolio Value"
     assert rows[1][1] == "=SUM(Combined!$G$2:$G)"
@@ -368,14 +364,6 @@ def test_build_summary_rows_uses_live_combined_formulas() -> None:
     assert rows[3][1] == "=IF(B2>0,B3/B2,0)"
     assert rows[4][0] == "Combined Cash Balance"
     assert rows[4][1] == "=SUM(Accounts!$D$2:$D)"
-    assert rows[6] == ["Cash Balance by Account", "Cash Balance", "Account"]
-    # Sorted alphabetically by display name: Roth IRA Kent then Trad IRA Lisa.
-    assert rows[7][0] == "Roth IRA Kent"
-    assert 'MATCH("****1820",Accounts!$A$2:$A,0)' in str(rows[7][1])
-    assert rows[8][0] == "Trad IRA Lisa"
-    assert 'MATCH("****9860",Accounts!$A$2:$A,0)' in str(rows[8][1])
-    assert rows[9][0] == "Combined"
-    assert rows[9][1] == "=SUM(B8:B9)"
 
 
 def test_build_snapshot_includes_unheld_recommended_buys_in_combined() -> None:
