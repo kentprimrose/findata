@@ -63,6 +63,20 @@ DEFAULT_SECURITY_TERMS: dict[str, SecurityTerm] = {
         cumulative="Debt (Senior Note)",
         issuer_ticker="ADAM",
     ),
+    "AGNCN": SecurityTerm(
+        symbol="AGNCN",
+        par=25.0,
+        coupon_pct=7.0,
+        freq=4,
+        call_date="2022-10-15",
+        call_price=25.0,
+        maturity_date="",
+        reset_benchmark="SOFR",
+        reset_spread_pct=5.373,
+        reset_date="2022-10-15",
+        cumulative="Yes",
+        issuer_ticker="AGNC",
+    ),
     "AOMN": SecurityTerm(
         symbol="AOMN",
         par=25.0,
@@ -91,6 +105,62 @@ DEFAULT_SECURITY_TERMS: dict[str, SecurityTerm] = {
         cumulative="Yes",
         issuer_ticker="EFC",
     ),
+    "EFC-C": SecurityTerm(
+        symbol="EFC-C",
+        par=25.0,
+        coupon_pct=8.625,
+        freq=4,
+        call_date="2028-04-30",
+        call_price=25.0,
+        maturity_date="",
+        reset_benchmark="5Y UST",
+        reset_spread_pct=5.13,
+        reset_date="2028-04-30",
+        cumulative="Yes",
+        issuer_ticker="EFC",
+    ),
+    "GAINZ": SecurityTerm(
+        symbol="GAINZ",
+        par=25.0,
+        coupon_pct=4.875,
+        freq=4,
+        call_date="2023-11-01",
+        call_price=25.0,
+        maturity_date="2028-11-01",
+        reset_benchmark="Fixed",
+        reset_spread_pct=None,
+        reset_date="",
+        cumulative="Debt (Senior Note)",
+        issuer_ticker="GAIN",
+    ),
+    "NLY-F": SecurityTerm(
+        symbol="NLY-F",
+        par=25.0,
+        coupon_pct=6.95,
+        freq=4,
+        call_date="2022-09-30",
+        call_price=25.0,
+        maturity_date="",
+        reset_benchmark="SOFR",
+        reset_spread_pct=5.255,
+        reset_date="2022-09-30",
+        cumulative="Yes",
+        issuer_ticker="NLY",
+    ),
+    "NLY-G": SecurityTerm(
+        symbol="NLY-G",
+        par=25.0,
+        coupon_pct=6.5,
+        freq=4,
+        call_date="2023-03-31",
+        call_price=25.0,
+        maturity_date="",
+        reset_benchmark="SOFR",
+        reset_spread_pct=4.434,
+        reset_date="2023-03-31",
+        cumulative="Yes",
+        issuer_ticker="NLY",
+    ),
     "OXSQH": SecurityTerm(
         symbol="OXSQH",
         par=25.0,
@@ -104,6 +174,34 @@ DEFAULT_SECURITY_TERMS: dict[str, SecurityTerm] = {
         reset_date="",
         cumulative="Debt (Senior Note)",
         issuer_ticker="OXSQ",
+    ),
+    "RITM-A": SecurityTerm(
+        symbol="RITM-A",
+        par=25.0,
+        coupon_pct=7.5,
+        freq=4,
+        call_date="2024-08-15",
+        call_price=25.0,
+        maturity_date="",
+        reset_benchmark="SOFR",
+        reset_spread_pct=6.064,
+        reset_date="2024-08-15",
+        cumulative="Yes",
+        issuer_ticker="RITM",
+    ),
+    "RITM-B": SecurityTerm(
+        symbol="RITM-B",
+        par=25.0,
+        coupon_pct=7.125,
+        freq=4,
+        call_date="2024-08-15",
+        call_price=25.0,
+        maturity_date="",
+        reset_benchmark="SOFR",
+        reset_spread_pct=5.902,
+        reset_date="2024-08-15",
+        cumulative="Yes",
+        issuer_ticker="RITM",
     ),
     "RITM-D": SecurityTerm(
         symbol="RITM-D",
@@ -119,31 +217,82 @@ DEFAULT_SECURITY_TERMS: dict[str, SecurityTerm] = {
         cumulative="Yes",
         issuer_ticker="RITM",
     ),
+    "RWAYL": SecurityTerm(
+        symbol="RWAYL",
+        par=25.0,
+        coupon_pct=7.5,
+        freq=4,
+        call_date="2024-07-28",
+        call_price=25.0,
+        maturity_date="2027-07-28",
+        reset_benchmark="Fixed",
+        reset_spread_pct=None,
+        reset_date="",
+        cumulative="Debt (Senior Note)",
+        issuer_ticker="RWAY",
+    ),
 }
+
+
+def term_to_row(term: SecurityTerm) -> list[CellValue]:
+    """Serialize a ``SecurityTerm`` into a ``Terms`` tab row."""
+    return [
+        term.symbol,
+        term.par,
+        term.coupon_pct,
+        term.freq,
+        term.call_date,
+        term.call_price,
+        term.maturity_date,
+        term.reset_benchmark,
+        "" if term.reset_spread_pct is None else term.reset_spread_pct,
+        term.reset_date,
+        term.cumulative,
+        term.issuer_ticker,
+    ]
 
 
 def default_terms_rows() -> list[list[CellValue]]:
     """Build initial headered rows for the ``Terms`` tab."""
     rows: list[list[CellValue]] = [list(TERMS_HEADERS)]
     for sym in sorted(DEFAULT_SECURITY_TERMS):
-        t = DEFAULT_SECURITY_TERMS[sym]
-        rows.append(
-            [
-                t.symbol,
-                t.par,
-                t.coupon_pct,
-                t.freq,
-                t.call_date,
-                t.call_price,
-                t.maturity_date,
-                t.reset_benchmark,
-                "" if t.reset_spread_pct is None else t.reset_spread_pct,
-                t.reset_date,
-                t.cumulative,
-                t.issuer_ticker,
-            ]
-        )
+        rows.append(term_to_row(DEFAULT_SECURITY_TERMS[sym]))
     return rows
+
+
+def merge_missing_default_terms(
+    existing_rows: Sequence[Sequence[str]],
+    symbols_to_seed: Sequence[str] | None = None,
+) -> tuple[list[list[CellValue]], int]:
+    """Append missing default term rows without altering user-edited rows.
+
+    Args:
+        existing_rows: Current rows read from the ``Terms`` tab.
+        symbols_to_seed: Optional subset of symbols to ensure are present.
+
+    Returns:
+        Tuple of ``(merged_rows, added_count)``.
+    """
+    if len(existing_rows) < 2:
+        seed = default_terms_rows()
+        return seed, len(seed) - 1
+
+    existing = parse_terms_rows(existing_rows)
+    candidates = (
+        sorted(
+            {s.upper() for s in symbols_to_seed if s.upper() in DEFAULT_SECURITY_TERMS}
+        )
+        if symbols_to_seed is not None
+        else sorted(DEFAULT_SECURITY_TERMS)
+    )
+    merged: list[list[CellValue]] = [list(row) for row in existing_rows]
+    added = 0
+    for sym in candidates:
+        if sym in existing:
+            continue
+        merged.append(term_to_row(DEFAULT_SECURITY_TERMS[sym]))
+        added += 1
+    return merged, added
 
 
 def _parse_float(raw: str) -> float | None:

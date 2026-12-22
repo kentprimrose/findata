@@ -77,6 +77,8 @@ _FIXED_INCOME_METRICS: tuple[str, ...] = (
 
 _ECONOMIC_METRICS: tuple[tuple[str, str], ...] = (
     ("Tier 1 — BDC Buzz", "ICE BofA Single-B Effective Yield"),
+    ("Tier 1 — BDC Buzz", "Average BDC 14-Day RSI"),
+    ("Tier 1 — BDC Buzz", "Average BDC Discount / Premium"),
     ("Tier 1 — BDC Buzz", "VIX"),
     ("Tier 1 — BDC Buzz", "CNN Fear & Greed"),
     ("Tier 1 — Systematic Income", "Overnight SOFR"),
@@ -167,6 +169,22 @@ def regular_div_per_share(fundamental: Mapping[str, Any]) -> float | None:
         and raw_freq > 0
     ):
         return round(float(raw_amt) / float(raw_freq), 4)
+    return None
+
+
+def quarterly_div_per_share(fundamental: Mapping[str, Any]) -> float | None:
+    """Compute quarterly cash dividend (annual ``divAmount / 4``) for NII coverage.
+
+    Normalizes monthly-paying BDCs (e.g. ``MAIN``, ``GAIN``, ``GLAD``, ``PFLT``,
+    ``TRIN``) to a 3-month dividend matching quarterly SEC XBRL NII.
+    """
+    raw_amt = fundamental.get("divAmount")
+    if (
+        isinstance(raw_amt, (int, float))
+        and not isinstance(raw_amt, bool)
+        and raw_amt > 0
+    ):
+        return round(float(raw_amt) / 4.0, 4)
     return None
 
 

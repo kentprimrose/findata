@@ -24,6 +24,14 @@ from findata.schwab import (
     fetch_quote_metadata,
     load_schwab_config,
 )
+from findata.sheets import SheetsClient, SheetsError
+from findata.universe import (
+    DEFAULT_UNIVERSE,
+    UNIVERSE_TAB_NAME,
+    active_entries,
+    parse_universe_rows,
+    universe_descriptions,
+)
 
 DEFAULT_HISTORY_DB = "~/.local/state/findata/history.sqlite3"
 DEFAULT_SCHWAB_CONFIG = "~/.config/findata/schwab.json"
@@ -485,41 +493,50 @@ def compute_multi_year_roe(
     return None
 
 
+def _median_spread(
+    members: Sequence[str],
+    values: Mapping[str, float],
+) -> dict[str, float]:
+    vals = [values[s] for s in members if s in values]
+    if len(vals) < 2:
+        return {}
+    med = statistics.median(vals)
+    return {s: round(values[s] - med, 4) for s in members if s in values}
+
+
 def compute_peer_spreads(
     discounts_by_sym: Mapping[str, float],
     yields_by_sym: Mapping[str, float],
     types_by_sym: Mapping[str, str],
+    sleeves_by_sym: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, float], dict[str, float]]:
     """Compute DSSP (discount spread) and YSSP (yield spread) vs peer median.
+
+    When ``sleeves_by_sym`` is supplied, CEFs are grouped by their sector sleeve
+    (e.g. ``CEF: Taxable Muni``) so spreads reflect true intra-sector peers.
 
     Args:
         discounts_by_sym: Mapping of uppercase symbol to current ``(P - NAV) / NAV``.
         yields_by_sym: Mapping of uppercase symbol to current dividend yield decimal.
         types_by_sym: Mapping of uppercase symbol to security type (e.g. ``BDC``).
+        sleeves_by_sym: Optional mapping of uppercase symbol to sector sleeve.
 
     Returns:
         Tuple of ``(dssp_by_symbol, yssp_by_symbol)``.
     """
+    sleeves = sleeves_by_sym or {}
     groups: dict[str, list[str]] = {}
     for sym, sec_type in types_by_sym.items():
-        if sec_type in ("BDC", "CEF"):
-            groups.setdefault(sec_type, []).append(sym)
+        if sec_type == "BDC":
+            groups.setdefault("BDC", []).append(sym)
+        elif sec_type == "CEF":
+            groups.setdefault(sleeves.get(sym) or "CEF", []).append(sym)
 
     dssp: dict[str, float] = {}
     yssp: dict[str, float] = {}
     for members in groups.values():
-        disc_vals = [discounts_by_sym[s] for s in members if s in discounts_by_sym]
-        if len(disc_vals) >= 2:
-            med_disc = statistics.median(disc_vals)
-            for s in members:
-                if s in discounts_by_sym:
-                    dssp[s] = round(discounts_by_sym[s] - med_disc, 4)
-        yld_vals = [yields_by_sym[s] for s in members if s in yields_by_sym]
-        if len(yld_vals) >= 2:
-            med_yld = statistics.median(yld_vals)
-            for s in members:
-                if s in yields_by_sym:
-                    yssp[s] = round(yields_by_sym[s] - med_yld, 4)
+        dssp.update(_median_spread(members, discounts_by_sym))
+        yssp.update(_median_spread(members, yields_by_sym))
     return dssp, yssp
 
 
@@ -557,6 +574,7 @@ def compute_history_metrics(
     symbols: Collection[str],
     types_by_sym: Mapping[str, str],
     *,
+    sleeves_by_sym: Mapping[str, str] | None = None,
     current_prices: Mapping[str, float] | None = None,
     current_navs: Mapping[str, float] | None = None,
     current_yields: Mapping[str, float] | None = None,
@@ -566,8 +584,9 @@ def compute_history_metrics(
 
     Args:
         store: Open ``HistoryStore`` database.
-        symbols: Uppercase ticker symbols in the current portfolio.
+        symbols: Uppercase ticker symbols in the current portfolio or universe.
         types_by_sym: Mapping of uppercase symbol to security type.
+        sleeves_by_sym: Optional mapping of symbol to peer sleeve for DSSP/YSSP.
         current_prices: Optional latest market prices to append for today.
         current_navs: Optional latest NAVs to append for today.
         current_yields: Optional current dividend yields (decimal) for YSSP.
@@ -607,16 +626,21 @@ def compute_history_metrics(
         if sym_metrics:
             results[raw_sym] = sym_metrics
 
-    dssp, yssp = compute_peer_spreads(discounts_now, yields_now, types_by_sym)
+    dssp, yssp = compute_peer_spreads(
+        discounts_now, yields_now, types_by_sym, sleeves_by_sym=sleeves_by_sym
+    )
+    sleeves_map = sleeves_by_sym or {}
     for sym, val in dssp.items():
+        grp = sleeves_map.get(sym) or types_by_sym.get(sym, "")
         results.setdefault(sym, {})["DSSP (Discount Spread vs Peers)"] = (
             val,
-            f"SQLite Peer Group ({types_by_sym.get(sym, '')})",
+            f"SQLite Peer Group ({grp})",
         )
     for sym, val in yssp.items():
+        grp = sleeves_map.get(sym) or types_by_sym.get(sym, "")
         results.setdefault(sym, {})["YSSP (Yield Spread vs Peers)"] = (
             val,
-            f"SQLite Peer Group ({types_by_sym.get(sym, '')})",
+            f"SQLite Peer Group ({grp})",
         )
     return results
 
@@ -751,8 +775,33 @@ def backfill_history(
     return totals
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point for backfilling the local SQLite history database."""
+def _load_universe_for_backfill(
+    google_key: Path,
+    spreadsheet_id: str,
+    log: Callable[[str], None],
+) -> tuple[list[str], dict[str, str]]:
+    entries = list(DEFAULT_UNIVERSE)
+    if google_key.expanduser().is_file() and spreadsheet_id:
+        try:
+            sheets = SheetsClient.from_service_account(spreadsheet_id, google_key)
+            rows = sheets.read_tab_values(UNIVERSE_TAB_NAME)
+            parsed = parse_universe_rows(rows)
+            if parsed:
+                entries = parsed
+                log(
+                    f"Loaded {len(entries)} symbols from Google Sheets "
+                    f"'{UNIVERSE_TAB_NAME}' tab."
+                )
+        except SheetsError:
+            log(
+                f"'{UNIVERSE_TAB_NAME}' tab not available yet; "
+                f"using {len(entries)} built-in Universe defaults."
+            )
+    active = active_entries(entries)
+    return [e.symbol for e in active], dict(universe_descriptions(active))
+
+
+def _build_backfill_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="findata-backfill",
         description="Backfill historical prices, NAVs, and dividends into SQLite.",
@@ -761,6 +810,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--schwab-config",
         default=os.environ.get("FINDATA_SCHWAB_CONFIG", DEFAULT_SCHWAB_CONFIG),
         help=f"Path to Schwab config JSON (default: {DEFAULT_SCHWAB_CONFIG}).",
+    )
+    parser.add_argument(
+        "--google-key",
+        default=os.environ.get(
+            "FINDATA_GOOGLE_KEY", "~/.config/findata/google-sa.json"
+        ),
+        help="Path to Google service account key JSON (for Universe tab).",
+    )
+    parser.add_argument(
+        "--spreadsheet-id",
+        default=os.environ.get(
+            "FINDATA_SPREADSHEET_ID",
+            "1TvE3avcU2xP2OprBNfiaE6HTCnNNEQGRrw8Ec1xQFjU",
+        ),
+        help="Target Google Spreadsheet ID (for Universe tab).",
     )
     parser.add_argument(
         "--history-db",
@@ -774,30 +838,59 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Yahoo Finance history range (default: 5y).",
     )
     parser.add_argument(
+        "--holdings-only",
+        action="store_true",
+        help="Backfill only current Schwab holdings (skip Universe candidates).",
+    )
+    parser.add_argument(
+        "--universe-only",
+        action="store_true",
+        help="Backfill only Universe candidates (skip Schwab positions lookup).",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
         help="Report step-by-step backfill progress.",
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point for backfilling the local SQLite history database."""
+    args = _build_backfill_parser().parse_args(argv)
 
     def log(msg: str) -> None:
         if args.verbose:
             print(msg, flush=True)
 
     cfg = load_schwab_config(Path(args.schwab_config))
-    log("Fetching current Schwab holdings symbols...")
-    accounts = fetch_accounts_with_positions(cfg)
-    symbols = sorted(
-        {
+    symbol_set: set[str] = set()
+    descriptions: dict[str, str] = {}
+
+    if not args.universe_only:
+        log("Fetching current Schwab holdings symbols...")
+        accounts = fetch_accounts_with_positions(cfg)
+        held = {
             str((pos.get("instrument") or {}).get("symbol") or "").strip().upper()
             for entry in accounts
             for pos in (entry.get("securitiesAccount") or {}).get("positions") or []
             if (pos.get("instrument") or {}).get("symbol")
         }
-    )
-    log(f"Found {len(symbols)} symbols: {', '.join(symbols)}")
-    _, descriptions = fetch_quote_metadata(cfg, symbols)
+        symbol_set.update(held)
+        log(f"Found {len(held)} held symbols.")
+
+    if not args.holdings_only:
+        uni_syms, uni_descs = _load_universe_for_backfill(
+            Path(args.google_key), args.spreadsheet_id, log
+        )
+        symbol_set.update(uni_syms)
+        descriptions.update(uni_descs)
+
+    symbols = sorted(symbol_set)
+    log(f"Total unique symbols to backfill ({len(symbols)}): {', '.join(symbols)}")
+    _, schwab_descs = fetch_quote_metadata(cfg, symbols)
+    descriptions.update(schwab_descs)
     sec_ua = os.environ.get("FINDATA_SEC_USER_AGENT", DEFAULT_SEC_USER_AGENT)
 
     with HistoryStore(Path(args.history_db)) as store:

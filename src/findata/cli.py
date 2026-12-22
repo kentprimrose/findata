@@ -35,7 +35,7 @@ from findata.holding_tabs import (
     ECONOMIC_TAB_NAME,
     build_economic_data_rows,
     build_holding_tabs,
-    regular_div_per_share,
+    quarterly_div_per_share,
 )
 from findata.holdings import (
     CellValue,
@@ -58,6 +58,8 @@ from findata.schwab import (
     fetch_trade_history,
     load_schwab_config,
 )
+from findata.screener import compute_bdc_sector_averages
+from findata.screener import main as screen_main
 from findata.sec_ai import fetch_ai_bdc_metrics
 from findata.sec_bdc import (
     BDC_OVERRIDES_HEADERS,
@@ -424,7 +426,7 @@ def _collect_symbol_metrics(
 
     # 3. SEC EDGAR XBRL + cached 10-Q extraction for BDCs & fixed-income issuers
     bdc_divs = {
-        sym: regular_div_per_share(fundamentals.get(sym, {}))
+        sym: quarterly_div_per_share(fundamentals.get(sym, {}))
         for sym, sec_type in types_by_sym.items()
         if sec_type == "BDC"
     }
@@ -689,6 +691,16 @@ def run(args: argparse.Namespace) -> int:
     terms = _load_or_seed_terms(sheets, log)
     bdc_overrides = _load_or_init_bdc_overrides(sheets, log)
     types_by_sym = _build_types_by_symbol(accounts, descriptions, nav_types)
+    held_bdcs = [sym for sym, st in types_by_sym.items() if st == "BDC"]
+    macro_metrics.update(
+        compute_bdc_sector_averages(
+            held_bdcs,
+            rsi_by_symbol,
+            prices,
+            fetched_navs,
+            source_label="Held BDC Portfolio",
+        )
+    )
     symbol_metrics = _collect_symbol_metrics(
         symbols=symbols,
         types_by_sym=types_by_sym,
@@ -745,14 +757,20 @@ def run(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the ``findata`` CLI command.
 
+    Dispatches ``findata screen ...`` to the two-stage candidate screener while
+    preserving default holdings-loader invocation for ``findata [flags]``.
+
     Args:
         argv: Optional sequence of command-line arguments.
 
     Returns:
         Process exit code.
     """
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "screen":
+        return screen_main(raw_argv[1:])
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     try:
         return run(args)
     except (SchwabError, SheetsError) as exc:

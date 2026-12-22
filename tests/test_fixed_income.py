@@ -17,7 +17,10 @@ def test_default_terms_round_trip() -> None:
     """Default Terms tab rows parse back into equivalent SecurityTerm objects."""
     raw_rows = [[str(c) for c in row] for row in default_terms_rows()]
     parsed = parse_terms_rows(raw_rows)
-    assert set(parsed) == {"ADAMG", "AOMN", "EFC-B", "OXSQH", "RITM-D"}
+    assert set(parsed) == set(DEFAULT_SECURITY_TERMS)
+    assert {"ADAMG", "AOMN", "EFC-B", "OXSQH", "RITM-D", "EFC-C", "RITM-A"} <= set(
+        parsed
+    )
     assert parsed["ADAMG"].coupon_pct == 9.125
     assert parsed["EFC-B"].reset_benchmark == "5Y UST"
     assert parsed["EFC-B"].reset_spread_pct == 4.99
