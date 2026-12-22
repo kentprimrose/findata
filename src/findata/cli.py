@@ -9,6 +9,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from findata.advise import main as advise_main
+from findata.drive import run_auth_drive
 from findata.fixed_income import (
     DEFAULT_SECURITY_TERMS,
     TERMS_TAB_NAME,
@@ -49,6 +51,7 @@ from findata.holdings import (
     positions_needing_cost_basis,
 )
 from findata.nav import DEFAULT_SEC_USER_AGENT, fetch_navs_with_sources
+from findata.packet import main as packet_main
 from findata.schwab import (
     SchwabConfig,
     SchwabError,
@@ -686,7 +689,7 @@ def run(args: argparse.Namespace) -> int:
         COMBINED_TAB, snapshot.combined_rows, value_input_option="USER_ENTERED"
     )
     sheets.hide_column(COMBINED_TAB, 1)
-    sheets.format_percent_columns(COMBINED_TAB, 14, 16)
+    sheets.format_allocation_columns(COMBINED_TAB, 14)
 
     created_tabs = sheets.ensure_account_tabs_from_template(
         COMBINED_TAB, list(snapshot.account_tabs), start_index=2
@@ -698,7 +701,7 @@ def run(args: argparse.Namespace) -> int:
         sheets.replace_tab_values(
             tab_title, tab_rows, value_input_option="USER_ENTERED"
         )
-        sheets.format_percent_columns(tab_title, 14, 16)
+        sheets.format_allocation_columns(tab_title, 14)
 
     macro_metrics = _collect_macro_metrics(
         config, Path(args.fred_key), args.verbose, log
@@ -791,6 +794,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "screen":
         return screen_main(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "packet":
+        return packet_main(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "advise":
+        return advise_main(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "auth-drive":
+        return run_auth_drive(raw_argv[1:])
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     try:

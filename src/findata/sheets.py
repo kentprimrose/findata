@@ -352,6 +352,42 @@ class SheetsClient:
         rows = resp.json().get("values") or []
         return [[str(cell) for cell in row] for row in rows]
 
+    def batch_read_tab_values(
+        self,
+        titles: Sequence[str],
+        *,
+        cell_range: str = "A1:Z1000",
+    ) -> dict[str, list[list[str]]]:
+        """Read multiple tabs in a single ``values:batchGet`` API call.
+
+        Args:
+            titles: Tab titles to fetch.
+            cell_range: A1 range applied to each tab.
+
+        Returns:
+            Mapping of ``tab_title -> rows`` (missing/empty tabs map to ``[]``).
+
+        Raises:
+            SheetsError: If the batchGet request fails.
+        """
+        if not titles:
+            return {}
+        params = [("ranges", f"'{t}'!{cell_range}") for t in titles]
+        resp = self._session.get(
+            f"{self._base_url}/values:batchGet",
+            headers=self._headers,
+            params=params,
+            timeout=30,
+        )
+        if not resp.ok:
+            raise SheetsError(f"Failed to batch-read tabs (HTTP {resp.status_code}).")
+        value_ranges = resp.json().get("valueRanges") or []
+        out: dict[str, list[list[str]]] = {}
+        for title, vr in zip(titles, value_ranges, strict=False):
+            raw_rows = vr.get("values") or []
+            out[title] = [[str(cell) for cell in row] for row in raw_rows]
+        return out
+
     def _build_tab_requests(
         self,
         existing: dict[str, int],
@@ -624,55 +660,113 @@ class SheetsClient:
             )
         return int(resp.json().get("updatedCells", 0))
 
-    def format_percent_columns(
+    def update_target_percents(
+        self,
+        targets_by_symbol: Mapping[str, float],
+        *,
+        combined_tab: str = "Combined",
+    ) -> int:
+        """Update ``Target Percent`` cells on ``Combined`` only.
+
+        Args:
+            targets_by_symbol: Mapping of uppercase ticker to decimal target
+                weight (e.g. ``{"BXSL": 0.04, "SGOV": 0.72}``).
+            combined_tab: Name of the combined holdings tab.
+
+        Returns:
+            Number of cells updated in the ``Target Percent`` column.
+        """
+        if not targets_by_symbol:
+            return 0
+        rows = self.read_tab_values(combined_tab)
+        if len(rows) < 2:
+            return 0
+        norm_hdr = [" ".join(c.split()) for c in rows[0]]
+        if "Symbol" not in norm_hdr or "Target Percent" not in norm_hdr:
+            return 0
+        sym_idx = norm_hdr.index("Symbol")
+        target_idx = norm_hdr.index("Target Percent")
+        col_letter = chr(ord("A") + target_idx)
+
+        upper_targets = {k.upper(): round(v, 2) for k, v in targets_by_symbol.items()}
+        col_values: list[list[float | str]] = []
+        matched = 0
+        for row in rows[1:]:
+            sym = row[sym_idx].strip().upper() if sym_idx < len(row) else ""
+            if sym in upper_targets:
+                col_values.append([upper_targets[sym]])
+                matched += 1
+            else:
+                existing = row[target_idx].strip() if target_idx < len(row) else ""
+                col_values.append([existing])
+        if matched == 0:
+            return 0
+
+        cell_range = quote(
+            f"'{combined_tab}'!{col_letter}2:{col_letter}{len(rows)}", safe=""
+        )
+        resp = self._write_with_retry(
+            "PUT",
+            f"{self._base_url}/values/{cell_range}",
+            params={"valueInputOption": "USER_ENTERED"},
+            json_body={"majorDimension": "ROWS", "values": col_values},
+        )
+        if not resp.ok:
+            raise SheetsError(
+                f"Failed to update Target Percent on '{combined_tab}' "
+                f"(HTTP {resp.status_code})."
+            )
+        return matched
+
+    def format_allocation_columns(
         self,
         title: str,
-        start_col: int,
-        end_col: int,
+        portfolio_pct_col: int = 14,
     ) -> None:
-        """Apply ``0.0%`` number format to data rows of a column span.
+        """Format Portfolio Percent (0.0%), Target Percent (0%), and Buy/Sell (+#/-#).
 
-        Touches only ``userEnteredFormat.numberFormat`` on rows 2+ so headers,
-        colors, borders, and other columns stay intact.
+        Touches only ``userEnteredFormat.numberFormat`` on rows 2+ for the three
+        allocation columns so headers, colors, borders, and A–N stay intact.
 
         Args:
             title: Target tab title.
-            start_col: Zero-based inclusive start column index.
-            end_col: Zero-based exclusive end column index.
+            portfolio_pct_col: Zero-based column index of ``Portfolio Percent``.
         """
         sheet_id = self.get_tab_ids().get(title)
         if sheet_id is None:
             return
+        specs = (
+            (portfolio_pct_col, "PERCENT", "0.0%"),
+            (portfolio_pct_col + 1, "PERCENT", "0%"),
+            (portfolio_pct_col + 2, "NUMBER", "+#,##0;-#,##0;0"),
+        )
+        requests_payload = [
+            {
+                "repeatCell": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "startRowIndex": 1,
+                        "startColumnIndex": col_idx,
+                        "endColumnIndex": col_idx + 1,
+                    },
+                    "cell": {
+                        "userEnteredFormat": {
+                            "numberFormat": {"type": fmt_type, "pattern": pattern}
+                        }
+                    },
+                    "fields": "userEnteredFormat.numberFormat",
+                }
+            }
+            for col_idx, fmt_type, pattern in specs
+        ]
         resp = self._write_with_retry(
             "POST",
             f"{self._base_url}:batchUpdate",
-            json_body={
-                "requests": [
-                    {
-                        "repeatCell": {
-                            "range": {
-                                "sheetId": sheet_id,
-                                "startRowIndex": 1,
-                                "startColumnIndex": start_col,
-                                "endColumnIndex": end_col,
-                            },
-                            "cell": {
-                                "userEnteredFormat": {
-                                    "numberFormat": {
-                                        "type": "PERCENT",
-                                        "pattern": "0.0%",
-                                    }
-                                }
-                            },
-                            "fields": "userEnteredFormat.numberFormat",
-                        }
-                    }
-                ]
-            },
+            json_body={"requests": requests_payload},
         )
         if not resp.ok:
             raise SheetsError(
-                f"Failed to format percent columns on '{title}' "
+                f"Failed to format allocation columns on '{title}' "
                 f"(HTTP {resp.status_code})."
             )
 

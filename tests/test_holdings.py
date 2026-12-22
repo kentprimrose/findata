@@ -155,6 +155,8 @@ def test_build_snapshot_uses_account_names_cost_basis_and_formula() -> None:
         '=IF(AND(ISNUMBER(F2),ISNUMBER(M2),M2>0),(F2-M2)/M2,"")',
         "=IFERROR(SUMIF(Combined!$C$2:$C,C2,Combined!$G$2:$G)/SUM(Combined!$G$2:$G),0)",
         0.12,
+        "=IF(AND(ISNUMBER(P2),ISNUMBER(O2),ISNUMBER(F2),F2>0),"
+        'ROUND(((P2-O2)*SUM(Combined!$G$2:$G))/F2,0),"")',
     ]
     acct_row = snapshot.account_tabs["Taxable Margin"][1]
     assert acct_row[2] == '=HYPERLINK("#gid=424242","VTI")'
@@ -162,6 +164,10 @@ def test_build_snapshot_uses_account_names_cost_basis_and_formula() -> None:
         "=IFERROR(SUMIF(Combined!$C$2:$C,C2,Combined!$G$2:$G)/SUM(Combined!$G$2:$G),0)"
     )
     assert "Combined!$P$2:$P" in str(acct_row[15])
+    assert acct_row[16] == (
+        "=IF(AND(ISNUMBER(P2),ISNUMBER(O2),ISNUMBER(F2),F2>0),"
+        'ROUND(((P2-O2)*SUM(Combined!$G$2:$G))/F2,0),"")'
+    )
 
 
 def test_extract_existing_target_percents_parses_pct_and_decimal() -> None:

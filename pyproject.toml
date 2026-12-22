@@ -13,6 +13,8 @@ dependencies = [
 findata = "findata.cli:main"
 findata-backfill = "findata.history:main"
 findata-screen = "findata.screener:main"
+findata-packet = "findata.packet:main"
+findata-advise = "findata.advise:main"
 
 [dependency-groups]
 dev = [

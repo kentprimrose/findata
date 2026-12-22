@@ -30,6 +30,7 @@ COMBINED_HEADERS: list[str] = [
     "Premium/\nDiscount",
     "Portfolio\nPercent",
     "Target\nPercent",
+    "Buy\n/Sell",
 ]
 
 _MATURITY_RE = re.compile(r"\b20\d{2}\b")
@@ -145,6 +146,10 @@ def _fill_combined_formulas(
         if is_account_tab:
             lookup = f"INDEX(Combined!$P$2:$P,MATCH(C{idx},Combined!$C$2:$C,0))"
             row[15] = f'=IFERROR(IF({lookup}="","",{lookup}),"")'
+        row[16] = (
+            f"=IF(AND(ISNUMBER(P{idx}),ISNUMBER(O{idx}),ISNUMBER(F{idx}),F{idx}>0),"
+            f'ROUND(((P{idx}-O{idx})*SUM(Combined!$G$2:$G))/F{idx},0),"")'
+        )
 
 
 def _unique_tab_title(base: str, used: set[str]) -> str:
@@ -571,6 +576,7 @@ def _position_row(
         "",  # Filled with =(Price-NAV)/NAV formula once row index is known.
         "",  # Filled with portfolio Market Value % formula once row index is known.
         target_pct,
+        "",  # Filled with recommended Buy/Sell share delta formula once known.
     ]
 
 
