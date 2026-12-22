@@ -147,7 +147,7 @@ def test_hide_column_sets_hidden_by_user() -> None:
 
 
 def test_compute_tab_order_places_config_tabs_and_sorts_detail_tabs() -> None:
-    """Prefix -> Account tabs -> Economic/Universe/Terms/BDC Overrides -> A-Z detail."""
+    """Summary -> Combined -> Candidates -> Accounts -> Config -> A-Z -> Accounts."""
     existing = [
         "XFLT",
         "Accounts",
@@ -157,6 +157,7 @@ def test_compute_tab_order_places_config_tabs_and_sorts_detail_tabs() -> None:
         "Trad IRA Lisa",
         "BDC Overrides",
         "Combined",
+        "Summary",
         "Roth IRA Kent",
         "Universe",
         "Economic Data",
@@ -167,8 +168,9 @@ def test_compute_tab_order_places_config_tabs_and_sorts_detail_tabs() -> None:
         account_tabs=["Roth IRA Kent", "Trad IRA Lisa"],
     )
     assert ordered == [
-        "Candidates",
+        "Summary",
         "Combined",
+        "Candidates",
         "Roth IRA Kent",
         "Trad IRA Lisa",
         "Economic Data",
@@ -233,3 +235,199 @@ def test_ensure_account_tabs_from_template_duplicates_missing_only() -> None:
             }
         }
     ]
+
+
+def test_update_summary_tab_writes_range_and_formats_new_sheet() -> None:
+    """Summary writes A1:C4 without clearing rows 5+ and formats when new."""
+    session = _FakeSession(
+        get_responses=[
+            _FakeResponse(
+                200,
+                {
+                    "sheets": [
+                        {
+                            "properties": {
+                                "sheetId": 99,
+                                "title": "Summary",
+                                "gridProperties": {"columnCount": 26},
+                            }
+                        }
+                    ]
+                },
+            )
+        ],
+        post_responses=[_FakeResponse(200, {})],
+        put_responses=[_FakeResponse(200, {"updatedCells": 12})],
+    )
+    client = SheetsClient("sheet-id", "token", session=cast(requests.Session, session))
+    rows = [
+        ["Metric", "Value", "Notes"],
+        ["Total Portfolio Value", "=SUM(Combined!$G$2:$G)+B5", "Total MV + Cash"],
+        [
+            "Projected Annual Income",
+            "=SUMPRODUCT(Combined!$G$2:$G,Combined!$L$2:$L)",
+            "",
+        ],
+        ["Current Effective Rate-of-Return", "=IF(B2>0,B3/B2,0)", "Yield"],
+        ["Combined Cash Balance", "=SUM(Accounts!$D$2:$D)", "Cash"],
+        ["", "", ""],
+        ["Cash Balance by Account", "Cash Balance", "Account"],
+        ["Roth IRA Kent", "=IFERROR(INDEX(Accounts!$D$2:$D,1),0)", "****1820"],
+        ["Combined", "=SUM(B8:B8)", "Total"],
+    ]
+    updated = client.update_summary_tab("Summary", rows, format_sheet=True)
+    assert updated == 12
+    # Must use PUT to A1:C9 (no :clear call so user rows below stay intact).
+    assert session.calls[0][0] == "PUT"
+    assert "A1%3AC9" in session.calls[0][1]
+    assert session.calls[0][2]["params"] == {"valueInputOption": "USER_ENTERED"}
+    # batchUpdate includes number formats, column trim D-Z, freeze row 1, and widths.
+    method, url, kwargs = session.calls[-1]
+    assert method == "POST"
+    assert url.endswith(":batchUpdate")
+    req_keys = [next(iter(r)) for r in kwargs["json"]["requests"]]
+    assert "deleteDimension" in req_keys
+    assert "updateSheetProperties" in req_keys
+    assert "repeatCell" in req_keys
+    assert "updateDimensionProperties" in req_keys
+
+
+def test_update_target_percents_appends_unheld_recommended_buys_and_prunes_stale() -> (
+    None
+):
+    """Unheld Target % > 0 appends Recommended row; 0% Recommended row is pruned."""
+    hdr = [
+        "Account Name",
+        "Account Num",
+        "Symbol",
+        "Type",
+        "Quantity",
+        "Price",
+        "Market\nValue",
+        "Cost\nBasis",
+        "Dividend\nPeriod",
+        "Ex-Dividend\nDate",
+        "Dividend\nDate",
+        "Dividend\n%",
+        "NAV",
+        "Premium/\nDiscount",
+        "Portfolio\nPercent",
+        "Target\nPercent",
+        "Buy\n/Sell",
+    ]
+    disp_rows = [
+        hdr,
+        [
+            "Roth IRA Kent",
+            "****1820",
+            "BXSL",
+            "BDC",
+            "100",
+            "$22",
+            "$2200",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "100%",
+            "4%",
+            "0",
+        ],
+        [
+            "Recommended",
+            "",
+            "OLD",
+            "BDC",
+            "0",
+            "$10",
+            "$0",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "0%",
+            "3%",
+            "+10",
+        ],
+    ]
+    formula_rows = [
+        hdr,
+        [
+            "=INDEX(...)",
+            "****1820",
+            '=HYPERLINK("#gid=1","BXSL")',
+            "BDC",
+            "100",
+            '=GOOGLEFINANCE(C2,"price")',
+            "=E2*F2",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "=O2",
+            "0.04",
+            "=Q2",
+        ],
+        [
+            "Recommended",
+            "",
+            "OLD",
+            "BDC",
+            "0",
+            '=GOOGLEFINANCE(C3,"price")',
+            "=E3*F3",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "=O3",
+            "0.03",
+            "=Q3",
+        ],
+    ]
+    session = _FakeSession(
+        get_responses=[
+            _FakeResponse(200, {"values": disp_rows}),
+            _FakeResponse(200, {"values": formula_rows}),
+            _FakeResponse(
+                200,
+                {"sheets": [{"properties": {"sheetId": 10, "title": "Combined"}}]},
+            ),
+        ],
+        post_responses=[
+            _FakeResponse(200, {"clearedRange": "Combined"}),
+            _FakeResponse(200, {}),
+        ],
+        put_responses=[_FakeResponse(200, {"updatedCells": 51})],
+    )
+    client = SheetsClient("sheet-id", "token", session=cast(requests.Session, session))
+    updated = client.update_target_percents(
+        {"BXSL": 0.06, "TSLX": 0.05, "OLD": 0.0},
+        symbol_types={"TSLX": "BDC"},
+        symbol_tab_ids={"TSLX": 777},
+    )
+    assert updated == 2
+    # Header + held BXSL (formula kept, target=0.06) + Recommended TSLX (OLD dropped).
+    put_call = [c for c in session.calls if c[0] == "PUT"][0]
+    written = put_call[2]["json"]["values"]
+    assert len(written) == 3
+    assert written[1][2] == '=HYPERLINK("#gid=1","BXSL")'
+    assert written[1][15] == 0.06
+    assert written[2][0] == "Recommended"
+    assert written[2][2] == '=HYPERLINK("#gid=777","TSLX")'
+    assert written[2][3] == "BDC"
+    assert written[2][4] == 0
+    assert written[2][15] == 0.05
+    assert "ROUND((((P3-O3)*SUM(Combined!$G$2:$G))/F3)" in str(written[2][16])

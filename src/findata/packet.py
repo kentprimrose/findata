@@ -13,6 +13,9 @@ from pathlib import Path
 from findata.fixed_income import TERMS_TAB_NAME
 from findata.holding_tabs import ECONOMIC_TAB_NAME
 from findata.holdings import (
+    CASH_SYMBOL,
+    DRY_POWDER_SYMBOLS,
+    RECOMMENDED_ACCOUNT_LABEL,
     _normalize_header,
     _parse_sheet_number,
     _parse_sheet_percent,
@@ -118,6 +121,34 @@ def _format_macro_section(econ_rows: Sequence[Sequence[str]]) -> list[str]:
     return lines
 
 
+def _format_account_allocation(
+    acct_totals: Mapping[str, float],
+    total_mv: float,
+) -> list[str]:
+    if not acct_totals:
+        return []
+    alloc_rows = [
+        [
+            acct_name,
+            f"${val:,.2f}",
+            f"{(val / total_mv) * 100:.1f}%" if total_mv > 0 else "NA",
+        ]
+        for acct_name, val in sorted(acct_totals.items())
+    ]
+    alloc_rows.append(
+        [
+            "**Total**",
+            f"**${total_mv:,.2f}**",
+            "**100.0%**" if total_mv > 0 else "NA",
+        ]
+    )
+    return [
+        "",
+        "### Account Allocation",
+        *_md_table(["Account", "Market Value", "% of Portfolio"], alloc_rows),
+    ]
+
+
 def _format_portfolio_section(
     combined_rows: Sequence[Sequence[str]],
     target_syms: set[str],
@@ -135,34 +166,39 @@ def _format_portfolio_section(
     i_mv = _col_index(hdr, "Market Value")
     i_cb = _col_index(hdr, "Cost Basis")
     i_pp = _col_index(hdr, "Portfolio Percent")
-    i_bs = _col_index(hdr, "Buy /Sell")
-    if i_bs is None:
-        i_bs = _col_index(hdr, "Buy / Sell")
+    i_bs = _col_index(hdr, "Buy /Sell") or _col_index(hdr, "Buy / Sell")
     i_tp = _col_index(hdr, "Target Percent")
 
-    total_mv = 0.0
-    sgov_mv = 0.0
-    sgov_qty = 0.0
-    sgov_px = ""
-    sgov_pct = ""
+    total_mv = sgov_mv = sgov_qty = cash_mv = 0.0
+    sgov_px = sgov_pct = ""
+    other_dp: dict[str, tuple[float, float, str]] = {}
     acct_totals: dict[str, float] = {}
     held_rows: list[list[str]] = []
 
     for row in combined_rows[1:]:
         sym = _cell(row, i_sym).upper()
         acct = _cell(row, i_acct)
+        qty_val = _parse_sheet_number(_cell(row, i_qty)) or 0.0
         mv = _parse_sheet_number(_cell(row, i_mv)) or 0.0
         total_mv += mv
-        if acct:
+        if acct and acct != RECOMMENDED_ACCOUNT_LABEL:
             acct_totals[acct] = acct_totals.get(acct, 0.0) + mv
+        if sym == CASH_SYMBOL:
+            cash_mv += mv
+            continue
         if sym == "SGOV":
             sgov_mv += mv
-            sgov_qty += _parse_sheet_number(_cell(row, i_qty)) or 0.0
-            if not sgov_px:
-                sgov_px = _cell(row, i_px)
-            if not sgov_pct:
-                sgov_pct = _cell(row, i_pp)
-        if sym in target_syms:
+            sgov_qty += qty_val
+            sgov_px = sgov_px or _cell(row, i_px)
+            sgov_pct = sgov_pct or _cell(row, i_pp)
+        elif sym in DRY_POWDER_SYMBOLS:
+            prev_mv, prev_qty, prev_px = other_dp.get(sym, (0.0, 0.0, ""))
+            other_dp[sym] = (
+                prev_mv + mv,
+                prev_qty + qty_val,
+                prev_px or _cell(row, i_px),
+            )
+        if sym in target_syms and qty_val > 0 and acct != RECOMMENDED_ACCOUNT_LABEL:
             pp_val = _parse_sheet_percent(_cell(row, i_pp))
             tp_val = _parse_sheet_percent(_cell(row, i_tp))
             gap = (
@@ -189,33 +225,32 @@ def _format_portfolio_section(
     sgov_extra = (
         f", {sgov_qty:,.0f} shs @ {sgov_px}" if (sgov_qty > 0 and sgov_px) else ""
     )
+    extra_dp_lines = [
+        f"  \n- **{dp_sym} Dry Powder:** ${dp_mv:,.2f} "
+        f"({(dp_mv / total_mv) * 100:.1f}%, {dp_qty:,.0f} shs @ {dp_px})"
+        if total_mv > 0 and dp_px
+        else f"  \n- **{dp_sym} Dry Powder:** ${dp_mv:,.2f}"
+        for dp_sym, (dp_mv, dp_qty, dp_px) in sorted(other_dp.items())
+    ]
+    cash_line = (
+        f"  \n- **Uninvested Cash:** ${cash_mv:,.2f} "
+        f"({(cash_mv / total_mv) * 100:.1f}%)"
+        if cash_mv > 0 and total_mv > 0
+        else ""
+    )
+    total_dp = sgov_mv + cash_mv + sum(v[0] for v in other_dp.values())
+    total_dp_line = (
+        f"  \n- **Total Dry Powder (incl. Cash):** ${total_dp:,.2f} "
+        f"({(total_dp / total_mv) * 100:.1f}%)"
+        if (other_dp or cash_mv > 0) and total_mv > 0
+        else ""
+    )
     lines.append(
         f"- **Total Portfolio Market Value:** ${total_mv:,.2f}  \n"
         f"- **SGOV Dry Powder:** ${sgov_mv:,.2f} ({sgov_pct or 'NA'}{sgov_extra})"
+        f"{''.join(extra_dp_lines)}{cash_line}{total_dp_line}"
     )
-    if acct_totals:
-        alloc_rows = [
-            [
-                acct_name,
-                f"${val:,.2f}",
-                f"{(val / total_mv) * 100:.1f}%" if total_mv > 0 else "NA",
-            ]
-            for acct_name, val in sorted(acct_totals.items())
-        ]
-        alloc_rows.append(
-            [
-                "**Total**",
-                f"**${total_mv:,.2f}**",
-                "**100.0%**" if total_mv > 0 else "NA",
-            ]
-        )
-        lines.extend(
-            [
-                "",
-                "### Account Allocation",
-                *_md_table(["Account", "Market Value", "% of Portfolio"], alloc_rows),
-            ]
-        )
+    lines.extend(_format_account_allocation(acct_totals, total_mv))
     lines.append("")
     lines.append("### Target Positions in Combined")
     lines.extend(
@@ -415,30 +450,80 @@ def _held_symbols_from_sheet(sheets: SheetsClient) -> set[str]:
     combined = sheets.read_tab_values(COMBINED_TAB)
     if len(combined) < 2:
         return set()
-    idx = _col_index(_normalize_header(combined[0]), "Symbol")
-    return {
-        sym
-        for row in combined[1:]
-        if (sym := _cell(row, idx).upper()) and sym != "SGOV"
-    }
+    hdr = _normalize_header(combined[0])
+    i_acct = _col_index(hdr, "Account Name")
+    i_sym = _col_index(hdr, "Symbol")
+    i_qty = _col_index(hdr, "Quantity")
+    out: set[str] = set()
+    for row in combined[1:]:
+        sym = _cell(row, i_sym).upper()
+        acct = _cell(row, i_acct)
+        qty = _parse_sheet_number(_cell(row, i_qty))
+        if (
+            not sym
+            or sym == CASH_SYMBOL
+            or sym in DRY_POWDER_SYMBOLS
+            or acct == RECOMMENDED_ACCOUNT_LABEL
+            or (qty is not None and qty <= 0)
+        ):
+            continue
+        out.add(sym)
+    return out
+
+
+def _ranked_unheld_triggers(
+    cand_rows: Sequence[Sequence[str]],
+) -> list[tuple[str, str]]:
+    hdr = _normalize_header(cand_rows[0])
+    i_sig = _col_index(hdr, "Signal")
+    i_sym = _col_index(hdr, "Symbol")
+    i_held = _col_index(hdr, "Held")
+    i_sleeve = _col_index(hdr, "Sleeve")
+    ranked: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for row in cand_rows[1:]:
+        if _cell(row, i_sig) != "BUY TRIGGER" or _cell(row, i_held).lower() != "no":
+            continue
+        sym = _cell(row, i_sym).upper()
+        if sym and sym not in seen:
+            seen.add(sym)
+            ranked.append((sym, _cell(row, i_sleeve) or "Other"))
+    return ranked
+
+
+def select_sleeve_diversified_triggers(
+    cand_rows: Sequence[Sequence[str]],
+    limit: int,
+) -> list[str]:
+    """Select up to ``limit`` unheld ``BUY TRIGGER`` symbols, diversified by Sleeve.
+
+    Picks the highest-ranked unheld ``BUY TRIGGER`` from each distinct ``Sleeve``
+    first, then fills remaining slots up to ``limit`` in rank order.
+    """
+    if len(cand_rows) < 2 or limit <= 0:
+        return []
+    ranked = _ranked_unheld_triggers(cand_rows)
+    picked: list[str] = []
+    seen_sleeves: set[str] = set()
+    for sym, sleeve in ranked:
+        if len(picked) >= limit:
+            break
+        if sleeve not in seen_sleeves:
+            picked.append(sym)
+            seen_sleeves.add(sleeve)
+    picked_set = set(picked)
+    for sym, _ in ranked:
+        if len(picked) >= limit:
+            break
+        if sym not in picked_set:
+            picked.append(sym)
+            picked_set.add(sym)
+    return picked
 
 
 def _top_trigger_symbols_from_sheet(sheets: SheetsClient, limit: int) -> set[str]:
     cands = sheets.read_tab_values(CANDIDATES_TAB_NAME)
-    if len(cands) < 2 or limit <= 0:
-        return set()
-    hdr = _normalize_header(cands[0])
-    i_sig = _col_index(hdr, "Signal")
-    i_sym = _col_index(hdr, "Symbol")
-    i_held = _col_index(hdr, "Held")
-    out: set[str] = set()
-    for row in cands[1:]:
-        if len(out) >= limit:
-            break
-        if _cell(row, i_sig) == "BUY TRIGGER" and _cell(row, i_held).lower() == "no":
-            if sym := _cell(row, i_sym).upper():
-                out.add(sym)
-    return out
+    return set(select_sleeve_diversified_triggers(cands, limit))
 
 
 def _resolve_target_symbols(

@@ -22,27 +22,38 @@ from findata.drive import (
     upload_pdf_to_drive,
 )
 from findata.fixed_income import TERMS_TAB_NAME
-from findata.holding_tabs import ECONOMIC_TAB_NAME
+from findata.holding_tabs import ECONOMIC_TAB_NAME, build_candidate_detail_rows
+from findata.holdings import CASH_SYMBOL, DRY_POWDER_SYMBOLS, format_security_type
 from findata.packet import (
     COMBINED_TAB,
     _held_symbols_from_sheet,
     _top_trigger_symbols_from_sheet,
     build_packet_markdown,
 )
+from findata.schwab import (
+    SchwabError,
+    fetch_daily_closes,
+    fetch_quote_snapshot,
+    load_schwab_config,
+)
 from findata.screener import (
     CANDIDATES_TAB_NAME,
     DEFAULT_GOOGLE_KEY,
+    DEFAULT_SCHWAB_CONFIG,
     DEFAULT_SPREADSHEET_ID,
+    _account_tabs_from_sheet,
 )
 from findata.sec_ai import resolve_agy_bin
 from findata.sec_bdc import BDC_OVERRIDES_TAB_NAME
 from findata.sheets import SheetsClient, SheetsError
+from findata.technicals import compute_rsi_14
 from findata.universe import UNIVERSE_TAB_NAME
 
 DEFAULT_REPORTS_DIR = "~/.local/state/findata/reports"
 DEFAULT_SKILL_DIR = "~/.gemini/antigravity-cli/skills/investment-committee"
 DEFAULT_AGY_MODEL = "gemini-4-neon-high"
 DEFAULT_AGY_EFFORT = "high"
+DEFAULT_TOP_TRIGGERS = 10
 DEFAULT_CHROME_PATHS: tuple[str, ...] = (
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -193,6 +204,44 @@ def extract_target_percents_from_report(markdown_text: str) -> dict[str, float]:
     return targets
 
 
+def _parse_table_types(table_lines: Sequence[str]) -> dict[str, str]:
+    if len(table_lines) < 3:
+        return {}
+    header = [
+        _clean_md_cell(c).lower() for c in table_lines[0].strip().strip("|").split("|")
+    ]
+    sym_idx = next((i for i, h in enumerate(header) if h in ("ticker", "symbol")), None)
+    type_idx = next((i for i, h in enumerate(header) if h == "type"), None)
+    if sym_idx is None or type_idx is None:
+        return {}
+    parsed: dict[str, str] = {}
+    for line in table_lines[2:]:
+        cells = [_clean_md_cell(c) for c in line.strip().strip("|").split("|")]
+        if max(sym_idx, type_idx) >= len(cells):
+            continue
+        sym = cells[sym_idx].upper()
+        sec_type = cells[type_idx]
+        if _SYMBOL_TOKEN_RE.match(sym) and sym != "TOTAL" and sec_type:
+            parsed[sym] = sec_type
+    return parsed
+
+
+def extract_symbol_types_from_report(markdown_text: str) -> dict[str, str]:
+    """Extract ``Symbol -> Type`` labels from IC Markdown summary tables."""
+    types: dict[str, str] = {}
+    current_table: list[str] = []
+    for line in markdown_text.splitlines():
+        if line.strip().startswith("|") and "|" in line.strip()[1:]:
+            current_table.append(line)
+        else:
+            if current_table:
+                types.update(_parse_table_types(current_table))
+                current_table = []
+    if current_table:
+        types.update(_parse_table_types(current_table))
+    return types
+
+
 def build_report_filename(timestamp: datetime | None = None) -> str:
     """Return a chronologically sortable PDF filename with local timestamp."""
     now = timestamp or datetime.now().astimezone()
@@ -333,18 +382,27 @@ def build_committee_prompt(
         "2. Output pure, cleanly formatted Markdown starting with an `# Investment "
         f"Committee Advice — {report_timestamp}` title, containing:\n"
         "   - **Executive Summary & Macro Regime Gate** (`Economic Data`, "
-        "`SGOV` dry powder, deployment posture, and a compact **Account "
-        "Allocation** Markdown table with columns `Account | Market Value | "
-        "% of Portfolio` — do not inline account totals as a comma-separated "
-        "bullet)\n"
+        "macro-driven **Strategic Dry Powder Target %** set FIRST from market "
+        "conditions per `portfolio-tracker.md` — NOT as a passive residual — "
+        "explicitly separating Strategic Dry Powder vs. any Temporary Staging "
+        "Reserve pending Stage 2 unlocks/limit fills, dry-powder vehicle split "
+        "across `SGOV` / `JAAA` / cash, and a compact **Account Allocation** "
+        "Markdown table with columns `Account | Market Value | % of Portfolio` "
+        "— do not inline account totals as a comma-separated bullet)\n"
         "   - **Portfolio & Candidate Action Summary Table** covering EVERY "
-        "current holding (including `SGOV`) and EVERY recommended unheld "
-        "security, with columns `Ticker | Held | Type | Score | Verdict | "
-        "Portfolio % | Target % | Buy / Sell (Shs) | Key Action / Limit Entry "
-        "/ Stop`. `Target %` MUST be rounded to 0 decimal places (integer %, "
-        "e.g. `5%`, `0%`, `25%`) based on sector allocation and current "
-        "security strength, and total `Target %` across all current holdings + "
-        "recommended buys + `SGOV` cash reserve MUST sum to `100%`. Compute "
+        "current holding (including `SGOV` / dry-powder ETFs) and EVERY "
+        "recommended unheld security, with columns `Ticker | Held | Type | "
+        "Score | Verdict | Portfolio % | Target % | Buy / Sell (Shs) | Key "
+        "Action / Limit Entry / Stop`. `Target %` MUST be rounded to 0 decimal "
+        "places (integer %, e.g. `5%`, `0%`, `25%`) representing steady-state "
+        "target weight (respecting single-security caps in `portfolio-tracker.md` "
+        "— do NOT ratchet an existing holding's `Target %` upward merely "
+        "because prior trades filled or `SGOV` is large; actively allocate the "
+        "Target Invested Budget across qualifying holdings AND verified unheld "
+        "`BUY TRIGGER` candidates across sleeves; explicitly justify any change "
+        "from a prior `Target %`), and total `Target %` across all current "
+        "holdings + recommended buys + dry-powder reserve (`SGOV`, `JAAA`, etc.) "
+        "MUST sum to `100%`. Compute "
         "`Buy / Sell (Shs)` as `round(((Target % - Portfolio %) * Total "
         "Portfolio MV) / Price)` (`+N` buy / `-N` sell / `0` hold).\n"
         "   - **Full 6-Block Scorecards** per §5 of SKILL.md for every symbol "
@@ -600,6 +658,96 @@ def _export_frozen_packet(
     return packet_path, symbols, digest
 
 
+def _fetch_basic_detail_data(
+    symbols: Sequence[str],
+    schwab_config_path: Path,
+    log: Callable[[str], None],
+) -> tuple[dict[str, dict[str, Any]], dict[str, str], dict[str, float]]:
+    fundamentals: dict[str, dict[str, Any]] = {}
+    descriptions: dict[str, str] = {}
+    rsi_by_sym: dict[str, float] = {}
+    expanded = schwab_config_path.expanduser()
+    if not expanded.is_file():
+        return fundamentals, descriptions, rsi_by_sym
+    try:
+        cfg = load_schwab_config(expanded)
+        fundamentals, descriptions, _ = fetch_quote_snapshot(cfg, set(symbols))
+        for sym in symbols:
+            rsi = compute_rsi_14(fetch_daily_closes(cfg, sym, months=3))
+            if rsi is not None:
+                rsi_by_sym[sym] = rsi
+    except SchwabError as exc:
+        log(f"Warning: Schwab lookup skipped for new detail tabs: {exc}")
+    return fundamentals, descriptions, rsi_by_sym
+
+
+def ensure_recommended_detail_tabs(
+    sheets: SheetsClient,
+    recommended_targets: Mapping[str, float],
+    symbol_types: Mapping[str, str],
+    *,
+    schwab_config_path: Path = Path(DEFAULT_SCHWAB_CONFIG),
+    log: Callable[[str], None] = lambda _: None,
+) -> dict[str, int]:
+    """Ensure every recommended symbol (Target % > 0) has a formatted detail tab.
+
+    Creates and populates detail tabs for newly recommended securities not yet
+    in Portfolio Tracker (e.g. dry-powder ETFs like ``JAAA`` or ad-hoc adds),
+    applies standard 4-column formatting, and re-sorts tabs alphabetically.
+
+    Args:
+        sheets: Authenticated Google Sheets client.
+        recommended_targets: Mapping of uppercase ticker to decimal target weight.
+        symbol_types: Optional mapping of uppercase ticker to ``Type`` label.
+        schwab_config_path: Path to Schwab config JSON for quote/dividend/RSI lookup.
+        log: Progress logger callback.
+
+    Returns:
+        Updated mapping of tab title to ``sheetId`` for clickable symbol links.
+    """
+    existing = sheets.get_tab_ids()
+    existing_upper = {k.upper() for k in existing}
+    missing = sorted(
+        sym.upper()
+        for sym, pct in recommended_targets.items()
+        if pct > 0 and sym.upper() != CASH_SYMBOL and sym.upper() not in existing_upper
+    )
+    if not missing:
+        return existing
+
+    log(f"Creating detail tab(s) for recommended securities: {', '.join(missing)}...")
+    sheets.ensure_tabs(missing)
+    sheets.format_detail_tabs(missing)
+
+    fundamentals, descriptions, rsi_by_sym = _fetch_basic_detail_data(
+        missing, schwab_config_path, log
+    )
+    types_upper = {k.upper(): v for k, v in symbol_types.items()}
+    tab_rows = {
+        sym: build_candidate_detail_rows(
+            sym,
+            sec_type=format_security_type(
+                sym,
+                types_upper.get(sym)
+                or ("ETF" if sym in DRY_POWDER_SYMBOLS else "Stock"),
+            ),
+            sleeve="Dry Powder" if sym in DRY_POWDER_SYMBOLS else "Recommended",
+            desc=descriptions.get(sym, ""),
+            fundamental=fundamentals.get(sym, {}),
+            nav_val=None,
+            nav_type="",
+            rsi_val=rsi_by_sym.get(sym),
+            sym_metrics={},
+        )
+        for sym in missing
+    }
+    sheets.batch_replace_tab_values(tab_rows, value_input_option="USER_ENTERED")
+    updated_ids = sheets.get_tab_ids()
+    acct_tabs = _account_tabs_from_sheet(sheets, updated_ids)
+    sheets.organize_tabs(account_tabs=acct_tabs)
+    return updated_ids
+
+
 def _build_advise_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="findata advise",
@@ -620,10 +768,10 @@ def _build_advise_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--top-triggers",
         type=int,
-        default=3,
+        default=DEFAULT_TOP_TRIGGERS,
         help=(
-            "Number of top unheld BUY TRIGGER candidates to include when "
-            "--symbols is omitted (default: 3)."
+            "Number of top sleeve-diversified unheld BUY TRIGGER candidates "
+            f"to include when --symbols is omitted (default: {DEFAULT_TOP_TRIGGERS})."
         ),
     )
     parser.add_argument(
@@ -754,6 +902,7 @@ def run_advise(args: argparse.Namespace) -> int:
     if not args.skip_sheet_update:
         recommended_targets = extract_target_percents_from_report(advice_md)
         if recommended_targets:
+            symbol_types = extract_symbol_types_from_report(advice_md)
             log(
                 f"Writing {len(recommended_targets)} recommended Target % value(s) "
                 "to Portfolio Tracker Combined tab..."
@@ -762,7 +911,20 @@ def run_advise(args: argparse.Namespace) -> int:
                 spreadsheet_id=args.spreadsheet_id,
                 key_path=Path(args.google_key),
             )
-            updated_targets = sheets.update_target_percents(recommended_targets)
+            tab_ids = ensure_recommended_detail_tabs(
+                sheets,
+                recommended_targets,
+                symbol_types,
+                schwab_config_path=Path(
+                    os.environ.get("FINDATA_SCHWAB_CONFIG", DEFAULT_SCHWAB_CONFIG)
+                ),
+                log=log,
+            )
+            updated_targets = sheets.update_target_percents(
+                recommended_targets,
+                symbol_types=symbol_types,
+                symbol_tab_ids=tab_ids,
+            )
             log(
                 f"Updated {updated_targets} Target Percent row(s) in Combined "
                 "(Buy/Sell and Account tabs recalculated automatically)."

@@ -35,19 +35,26 @@ from findata.history import (
 )
 from findata.holding_tabs import (
     ECONOMIC_TAB_NAME,
+    build_candidate_detail_rows,
     build_economic_data_rows,
     build_holding_tabs,
     quarterly_div_per_share,
 )
 from findata.holdings import (
+    CASH_SYMBOL,
+    DRY_POWDER_SYMBOLS,
+    SUMMARY_TAB_NAME,
     CellValue,
     build_snapshot,
+    build_summary_rows,
     classify_security_type,
     compute_cost_basis,
     extract_account_names,
     extract_existing_navs,
     extract_existing_positions,
+    extract_existing_symbol_types,
     extract_existing_target_percents,
+    format_security_type,
     positions_needing_cost_basis,
 )
 from findata.nav import DEFAULT_SEC_USER_AGENT, fetch_navs_with_sources
@@ -73,6 +80,7 @@ from findata.sec_bdc import (
     BDC_OVERRIDES_TAB_NAME,
     DEFAULT_SEC_CACHE_DB,
     derive_bdc_tier_and_target,
+    derive_ex_pik_coverage,
     fetch_sec_credit_metrics,
     parse_bdc_overrides_rows,
 )
@@ -341,19 +349,8 @@ def _merge_ai_bdc_metrics(
             if metric_name not in target:
                 target[metric_name] = val_src
 
-        # Recompute Ex-PIK Cash NII Coverage if AI supplied PIK % and XBRL omitted it.
-        if (
-            "Ex-PIK Cash NII Coverage" not in target
-            and "PIK % of Total Investment Income" in target
-            and "Normalized Core NII Coverage" in target
-        ):
-            pik_pct = _float_metric(target, "PIK % of Total Investment Income")
-            cov = _float_metric(target, "Normalized Core NII Coverage")
-            if pik_pct is not None and cov is not None and bdc_divs.get(sym):
-                # Conservative cash coverage approximation: NII coverage * (1 - PIK%)
-                ex_pik_cov = round(cov * max(0.0, 1.0 - pik_pct), 4)
-                src = target["PIK % of Total Investment Income"][1]
-                target["Ex-PIK Cash NII Coverage"] = (ex_pik_cov, f"Derived ({src})")
+        if bdc_divs.get(sym):
+            derive_ex_pik_coverage(target)
 
 
 def _apply_fixed_income_terms(
@@ -495,10 +492,11 @@ def _collect_symbol_metrics(
     for sym, mdict in bdc_overrides.items():
         combined.setdefault(sym, {}).update(mdict)
 
-    # 5. Derive preliminary BDC Tier (1–4) & ST Target Price
+    # 5. Derive Ex-PIK coverage fallback & preliminary BDC Tier (1–4) / ST Target Price
     single_b = _float_metric(macro_metrics, "ICE BofA Single-B Effective Yield")
     for sym in bdc_divs:
         sm = combined.setdefault(sym, {})
+        derive_ex_pik_coverage(sm)
         derived = derive_bdc_tier_and_target(
             coverage=_float_metric(sm, "Normalized Core NII Coverage"),
             non_accruals_fv=_float_metric(sm, "Non-Accruals (% Fair Value)"),
@@ -576,6 +574,48 @@ def _fill_missing_dividends_from_history(
                 )
 
 
+def _write_non_universe_recommended_tabs(
+    sheets: SheetsClient,
+    recommended_symbols: set[str],
+    *,
+    existing_symbol_types: Mapping[str, str],
+    descriptions: Mapping[str, str],
+    fundamentals: Mapping[str, Mapping[str, Any]],
+    fetched_navs: Mapping[str, float],
+    nav_types: Mapping[str, str],
+    rsi_by_symbol: Mapping[str, float],
+    log: Callable[[str], None],
+) -> None:
+    if not recommended_symbols:
+        return
+    universe_rows = (
+        sheets.read_tab_values(UNIVERSE_TAB_NAME)
+        if UNIVERSE_TAB_NAME in sheets.get_tab_ids()
+        else []
+    )
+    universe_syms = {
+        r[0].strip().upper() for r in universe_rows[1:] if r and r[0].strip()
+    }
+    for sym in sorted(recommended_symbols - universe_syms):
+        rec_rows = build_candidate_detail_rows(
+            sym,
+            sec_type=format_security_type(
+                sym,
+                existing_symbol_types.get(sym)
+                or ("ETF" if sym in DRY_POWDER_SYMBOLS else "Stock"),
+            ),
+            sleeve="Dry Powder" if sym in DRY_POWDER_SYMBOLS else "Recommended",
+            desc=descriptions.get(sym, ""),
+            fundamental=fundamentals.get(sym, {}),
+            nav_val=fetched_navs.get(sym),
+            nav_type=nav_types.get(sym, ""),
+            rsi_val=rsi_by_symbol.get(sym),
+            sym_metrics={},
+        )
+        log(f"Writing recommended detail tab {sym} ({len(rec_rows)} rows)...")
+        sheets.replace_tab_values(sym, rec_rows, value_input_option="USER_ENTERED")
+
+
 def run(args: argparse.Namespace) -> int:
     """Execute the holdings load workflow.
 
@@ -601,10 +641,15 @@ def run(args: argparse.Namespace) -> int:
         spreadsheet_id=args.spreadsheet_id,
         key_path=Path(args.google_key),
     )
+    summary_created = False
     if not args.dry_run:
-        log(f"Ensuring tabs ({CANDIDATES_TAB_NAME}, {COMBINED_TAB}, {ACCOUNTS_TAB})...")
+        summary_created = SUMMARY_TAB_NAME not in sheets.get_tab_ids()
+        log(
+            f"Ensuring tabs ({SUMMARY_TAB_NAME}, {COMBINED_TAB}, "
+            f"{CANDIDATES_TAB_NAME}, {ACCOUNTS_TAB})..."
+        )
         sheets.ensure_tabs(
-            (CANDIDATES_TAB_NAME, COMBINED_TAB),
+            (SUMMARY_TAB_NAME, COMBINED_TAB, CANDIDATES_TAB_NAME),
             renames={LEGACY_HOLDINGS_TAB: COMBINED_TAB},
             reorder=True,
         )
@@ -616,26 +661,37 @@ def run(args: argparse.Namespace) -> int:
     existing_positions = extract_existing_positions(existing_combined_rows)
     existing_navs = extract_existing_navs(existing_combined_rows)
     existing_targets = extract_existing_target_percents(existing_combined_rows)
+    existing_symbol_types = extract_existing_symbol_types(existing_combined_rows)
     symbols = {
         str((pos.get("instrument") or {}).get("symbol") or "").strip().upper()
         for entry in accounts
         for pos in (entry.get("securitiesAccount") or {}).get("positions") or []
         if (pos.get("instrument") or {}).get("symbol")
     }
+    recommended_symbols = {
+        sym
+        for sym, pct in existing_targets.items()
+        if pct > 0 and sym not in symbols and sym not in ("SGOV", CASH_SYMBOL)
+    }
+    quote_symbols = symbols | recommended_symbols
     symbol_tab_ids: dict[str, int] = {}
-    if not args.dry_run and symbols:
-        sheets.ensure_tabs(sorted(symbols))
+    if not args.dry_run and quote_symbols:
+        before_ids = sheets.get_tab_ids()
+        sheets.ensure_tabs(sorted(quote_symbols))
+        newly_created = [s for s in sorted(quote_symbols) if s not in before_ids]
+        if newly_created:
+            sheets.format_detail_tabs(newly_created)
         all_tab_ids = sheets.get_tab_ids()
-        symbol_tab_ids = {s: all_tab_ids[s] for s in symbols if s in all_tab_ids}
-    log(f"Fetching Schwab quotes & fundamentals for {len(symbols)} symbols...")
-    fundamentals, descriptions, prices = fetch_quote_snapshot(config, symbols)
+        symbol_tab_ids = {s: all_tab_ids[s] for s in quote_symbols if s in all_tab_ids}
+    log(f"Fetching Schwab quotes & fundamentals for {len(quote_symbols)} symbols...")
+    fundamentals, descriptions, prices = fetch_quote_snapshot(config, quote_symbols)
     _fill_missing_dividends_from_history(
-        fundamentals, symbols, Path(args.history_db), log
+        fundamentals, quote_symbols, Path(args.history_db), log
     )
     sec_user_agent = os.environ.get("FINDATA_SEC_USER_AGENT", DEFAULT_SEC_USER_AGENT)
     log("Fetching NAVs for CEFs (Yahoo X<SYM>X) and BDCs (SEC EDGAR)...")
     fetched_navs, nav_types = fetch_navs_with_sources(
-        symbols,
+        quote_symbols,
         descriptions,
         sec_user_agent=sec_user_agent,
         on_progress=log if args.verbose else None,
@@ -668,6 +724,7 @@ def run(args: argparse.Namespace) -> int:
         descriptions=descriptions,
         nav_types=nav_types,
         existing_targets=existing_targets,
+        existing_symbol_types=existing_symbol_types,
         symbol_tab_ids=symbol_tab_ids,
     )
 
@@ -681,9 +738,19 @@ def run(args: argparse.Namespace) -> int:
         )
         return 0
 
-    log(f"Writing {ACCOUNTS_TAB} and {COMBINED_TAB} tabs...")
+    log(f"Writing {SUMMARY_TAB_NAME}, {ACCOUNTS_TAB}, and {COMBINED_TAB} tabs...")
     accounts_cells = sheets.replace_tab_values(
         ACCOUNTS_TAB, snapshot.account_rows, value_input_option="RAW"
+    )
+    sheets.format_currency_column(ACCOUNTS_TAB, 3)
+    sheets.update_summary_tab(
+        SUMMARY_TAB_NAME,
+        build_summary_rows(
+            COMBINED_TAB,
+            accounts_tab=ACCOUNTS_TAB,
+            account_rows=snapshot.account_rows,
+        ),
+        format_sheet=summary_created,
     )
     combined_cells = sheets.replace_tab_values(
         COMBINED_TAB, snapshot.combined_rows, value_input_option="USER_ENTERED"
@@ -692,7 +759,7 @@ def run(args: argparse.Namespace) -> int:
     sheets.format_allocation_columns(COMBINED_TAB, 14)
 
     created_tabs = sheets.ensure_account_tabs_from_template(
-        COMBINED_TAB, list(snapshot.account_tabs), start_index=2
+        COMBINED_TAB, list(snapshot.account_tabs), start_index=3
     )
     if created_tabs:
         log(f"Created {len(created_tabs)} account tabs: {', '.join(created_tabs)}")
@@ -706,7 +773,7 @@ def run(args: argparse.Namespace) -> int:
     macro_metrics = _collect_macro_metrics(
         config, Path(args.fred_key), args.verbose, log
     )
-    rsi_by_symbol = _collect_rsi(config, symbols, log)
+    rsi_by_symbol = _collect_rsi(config, quote_symbols, log)
     terms = _load_or_seed_terms(sheets, log)
     bdc_overrides = _load_or_init_bdc_overrides(sheets, log)
     types_by_sym = _build_types_by_symbol(accounts, descriptions, nav_types)
@@ -762,6 +829,18 @@ def run(args: argparse.Namespace) -> int:
         log(f"Writing holding tab {sym} ({len(tab_rows)} rows)...")
         sheets.replace_tab_values(sym, tab_rows, value_input_option="USER_ENTERED")
 
+    _write_non_universe_recommended_tabs(
+        sheets,
+        recommended_symbols,
+        existing_symbol_types=existing_symbol_types,
+        descriptions=descriptions,
+        fundamentals=fundamentals,
+        fetched_navs=fetched_navs,
+        nav_types=nav_types,
+        rsi_by_symbol=rsi_by_symbol,
+        log=log,
+    )
+
     final_tab_ids = sheets.get_tab_ids()
     for cfg_tab in (UNIVERSE_TAB_NAME, TERMS_TAB_NAME, BDC_OVERRIDES_TAB_NAME):
         sheets.link_tab_symbols(cfg_tab, final_tab_ids)
@@ -771,7 +850,7 @@ def run(args: argparse.Namespace) -> int:
     print(
         f"Loaded {snapshot.account_count} accounts ({accounts_cells} cells), "
         f"{snapshot.position_count} positions ({combined_cells} cells; "
-        f"{recalculated} cost basis recalculated), "
+        f"{recalculated} cost basis recalculated), {SUMMARY_TAB_NAME}, "
         f"{len(snapshot.account_tabs)} account tabs, "
         f"{ECONOMIC_TAB_NAME}, {TERMS_TAB_NAME}, and "
         f"{len(holding_tabs)} holding tabs into {args.spreadsheet_id}."

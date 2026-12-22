@@ -53,6 +53,7 @@ from findata.sec_bdc import (
     BDC_OVERRIDES_TAB_NAME,
     DEFAULT_SEC_CACHE_DB,
     derive_bdc_tier_and_target,
+    derive_ex_pik_coverage,
     fetch_sec_credit_metrics,
 )
 from findata.sec_cef import fetch_sec_cef_metrics
@@ -868,10 +869,10 @@ def _build_screen_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--deep-top",
         type=int,
-        default=0,
+        default=12,
         help=(
             "Run Stage 2 deep SEC/AI extraction on the top N unheld "
-            "BUY TRIGGER / WATCH candidates (default: 0)."
+            "BUY TRIGGER / WATCH candidates (default: 12)."
         ),
     )
     parser.add_argument(
@@ -984,6 +985,7 @@ def _run_stage2_extraction(
 
     for sym in bdc_targets:
         sm = symbol_metrics.setdefault(sym, {})
+        derive_ex_pik_coverage(sm)
         sm.update(
             derive_bdc_tier_and_target(
                 coverage=_num(sm, "Normalized Core NII Coverage"),
@@ -1209,6 +1211,8 @@ def run_screen(args: argparse.Namespace) -> int:
     )
 
     bdc_symbols = [e.symbol for e in entries if e.sec_type == "BDC"]
+    for sym in bdc_symbols:
+        derive_ex_pik_coverage(symbol_metrics.setdefault(sym, {}))
     macro_metrics.update(
         compute_bdc_sector_averages(bdc_symbols, rsi_by_symbol, prices, navs)
     )
@@ -1268,7 +1272,7 @@ def run_screen(args: argparse.Namespace) -> int:
         return 0
 
     existing_tab_ids = sheets.get_tab_ids()
-    sheets.ensure_tabs([CANDIDATES_TAB_NAME], reorder=True)
+    sheets.ensure_tabs([CANDIDATES_TAB_NAME])
     sheets.ensure_tabs([ECONOMIC_TAB_NAME, *sorted(symbols)])
     tab_ids = sheets.get_tab_ids()
     newly_created = [s for s in sorted(symbols) if s not in existing_tab_ids]

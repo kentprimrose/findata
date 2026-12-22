@@ -12,6 +12,7 @@ from findata.advise import (
     _build_advise_parser,
     build_committee_prompt,
     build_report_filename,
+    extract_symbol_types_from_report,
     extract_target_percents_from_report,
     format_agy_stream_event,
     render_markdown_to_pdf,
@@ -51,6 +52,7 @@ def test_advise_parser_defaults_and_overrides() -> None:
     assert defaults.verbose is False
     assert defaults.model == "gemini-4-neon-high"
     assert defaults.effort == "high"
+    assert defaults.top_triggers == 10
     assert parser.parse_args(["--verbose"]).verbose is True
     assert parser.parse_args(["-v"]).verbose is True
     overridden = parser.parse_args(
@@ -147,6 +149,13 @@ def test_extract_target_percents_from_report_parses_markdown_tables() -> None:
 """
     targets = extract_target_percents_from_report(md)
     assert targets == {"ADAMG": 0.06, "EFC-B": 0.03, "SGOV": 0.72, "OTF": 0.0}
+    typed_md = (
+        "| Ticker | Held | Type | Target % |\n"
+        "| --- | --- | --- | --- |\n"
+        "| **TSLX** | No | BDC | 5% |\n"
+        "| **PDI** | No | CEF | 0% |\n"
+    )
+    assert extract_symbol_types_from_report(typed_md) == {"TSLX": "BDC", "PDI": "CEF"}
 
 
 def test_build_report_filename_is_chronologically_sortable() -> None:
@@ -263,3 +272,51 @@ def test_upload_pdf_to_drive_raises_helpful_error_when_missing_creds(
         assert "findata auth-drive" in str(exc)
     else:
         raise AssertionError("Expected DriveUploadError")
+
+
+def test_ensure_recommended_detail_tabs_creates_missing_tab(tmp_path: Path) -> None:
+    """Missing detail tabs for Target % > 0 recommendations are created & formatted."""
+    from findata.advise import ensure_recommended_detail_tabs
+
+    class _FakeSheets:
+        def __init__(self) -> None:
+            self.tabs: dict[str, int] = {"Combined": 1, "TSLX": 2}
+            self.ensured: list[str] = []
+            self.formatted: list[str] = []
+            self.written: dict[str, Any] = {}
+            self.organized = False
+
+        def get_tab_ids(self) -> dict[str, int]:
+            return dict(self.tabs)
+
+        def ensure_tabs(self, titles: Any) -> None:
+            for t in titles:
+                self.ensured.append(t)
+                self.tabs[t] = 100 + len(self.tabs)
+
+        def format_detail_tabs(self, titles: Any) -> None:
+            self.formatted.extend(titles)
+
+        def batch_replace_tab_values(self, tab_rows: Any, **_: Any) -> int:
+            self.written.update(tab_rows)
+            return len(tab_rows)
+
+        def read_tab_values(self, title: str) -> list[list[str]]:
+            return []
+
+        def organize_tabs(self, **_: Any) -> None:
+            self.organized = True
+
+    fake = _FakeSheets()
+    tab_ids = ensure_recommended_detail_tabs(
+        cast(Any, fake),
+        {"TSLX": 0.04, "JAAA": 0.33, "PDI": 0.0},
+        {"JAAA": "ETF", "TSLX": "BDC"},
+        schwab_config_path=tmp_path / "no-schwab.json",
+    )
+    assert fake.ensured == ["JAAA"]
+    assert fake.formatted == ["JAAA"]
+    assert "JAAA" in fake.written
+    assert ["Overview", "Sleeve", "Dry Powder", "Universe"] in fake.written["JAAA"]
+    assert fake.organized is True
+    assert "JAAA" in tab_ids

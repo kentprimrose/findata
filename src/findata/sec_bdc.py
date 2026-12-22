@@ -603,6 +603,48 @@ def extract_bdc_filing_text_metrics(html: str) -> dict[str, CellValue]:
     return out
 
 
+def _metric_float(
+    metrics: Mapping[str, tuple[CellValue, str]],
+    key: str,
+) -> float | None:
+    item = metrics.get(key)
+    if not item:
+        return None
+    val = item[0]
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    return None
+
+
+def derive_ex_pik_coverage(
+    metrics: dict[str, tuple[CellValue, str]],
+) -> bool:
+    """Derive ``Ex-PIK Cash NII Coverage`` from GAAP NII coverage and PIK %.
+
+    Uses the conservative approximation ``coverage * (1 - pik_pct)`` whenever
+    ``Ex-PIK Cash NII Coverage`` is absent or ``"NA"`` while both
+    ``Normalized Core NII Coverage`` and ``PIK % of Total Investment Income``
+    are numeric.
+
+    Args:
+        metrics: Mutable per-symbol metric dict ``metric -> (value, source)``.
+
+    Returns:
+        ``True`` if ``Ex-PIK Cash NII Coverage`` was derived and inserted.
+    """
+    existing = _metric_float(metrics, "Ex-PIK Cash NII Coverage")
+    if existing is not None:
+        return False
+    cov = _metric_float(metrics, "Normalized Core NII Coverage")
+    pik_pct = _metric_float(metrics, "PIK % of Total Investment Income")
+    if cov is None or pik_pct is None or cov <= 0 or pik_pct < 0:
+        return False
+    ex_pik_cov = round(cov * max(0.0, 1.0 - pik_pct), 4)
+    src = metrics["PIK % of Total Investment Income"][1]
+    metrics["Ex-PIK Cash NII Coverage"] = (ex_pik_cov, f"Derived ({src})")
+    return True
+
+
 def derive_bdc_tier_and_target(
     *,
     coverage: float | None,

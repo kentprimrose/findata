@@ -11,6 +11,20 @@ ACCOUNTS_HEADERS: list[str] = [
     "Account",
     "Account Type",
     "Name",
+    "Cash Balance",
+]
+
+SUMMARY_TAB_NAME = "Summary"
+CASH_SYMBOL = "CASH"
+RECOMMENDED_ACCOUNT_LABEL = "Recommended"
+DRY_POWDER_SYMBOLS: frozenset[str] = frozenset(
+    {"SGOV", "JAAA", "USFR", "TFLO", "BIL", "SHV", "VBIL", "BOXX"}
+)
+
+SUMMARY_HEADERS: list[str] = [
+    "Metric",
+    "Value",
+    "Notes",
 ]
 
 COMBINED_HEADERS: list[str] = [
@@ -35,6 +49,24 @@ COMBINED_HEADERS: list[str] = [
 
 _MATURITY_RE = re.compile(r"\b20\d{2}\b")
 _PREFERRED_SYM_RE = re.compile(r"^[A-Z]+-[A-Z]$")
+_TRAILING_PAREN_RE = re.compile(r"\s*\([^)]*\)\s*$")
+
+
+def format_security_type(symbol: str, sec_type: str) -> str:
+    """Append `` (rsv)`` to dry-powder reserve securities (e.g. ``ETF (rsv)``).
+
+    Args:
+        symbol: Ticker symbol.
+        sec_type: Base security-type label (e.g. ``ETF``, ``ETF (Staging)``).
+
+    Returns:
+        Formatted security-type label with `` (rsv)`` for dry-powder symbols.
+    """
+    cleaned = sec_type.strip()
+    if symbol.strip().upper() not in DRY_POWDER_SYMBOLS:
+        return cleaned
+    base = _TRAILING_PAREN_RE.sub("", cleaned).strip() or "ETF"
+    return f"{base} (rsv)"
 
 
 def classify_security_type(
@@ -45,6 +77,9 @@ def classify_security_type(
 ) -> str:
     """Return a brief security-type label for the ``Type`` column.
 
+    Dry-powder reserve securities (e.g. ``SGOV``, ``JAAA``) receive a
+    `` (rsv)`` suffix such as ``ETF (rsv)``.
+
     Args:
         symbol: Ticker symbol.
         asset_type: Schwab position ``assetType``.
@@ -52,32 +87,35 @@ def classify_security_type(
         nav_type: Optional ``CEF`` or ``BDC`` classification from NAV lookup.
 
     Returns:
-        Brief label such as ``BDC``, ``CEF``, ``ETF``, ``PFD``, ``Note``,
-        ``MF``, ``REIT``, or ``Stock``.
+        Brief label such as ``BDC``, ``CEF``, ``ETF``, ``ETF (rsv)``, ``PFD``,
+        ``Note``, ``MF``, ``REIT``, or ``Stock``.
     """
     if nav_type:
-        return nav_type
+        return format_security_type(symbol, nav_type)
     sym = symbol.strip().upper()
     desc = description.upper()
+    base = ""
     if "%" in desc and _MATURITY_RE.search(desc):
-        return "Note"
-    if _PREFERRED_SYM_RE.match(sym) or any(
+        base = "Note"
+    elif _PREFERRED_SYM_RE.match(sym) or any(
         tok in desc for tok in ("PFD", "PRF", "PREF")
     ):
-        return "PFD"
-    if "BDC" in desc:
-        return "BDC"
-    if "REIT" in desc:
-        return "REIT"
-    if asset_type == "COLLECTIVE_INVESTMENT":
-        return "CEF" if "TRUST" in desc else "ETF"
-    if asset_type == "MUTUAL_FUND":
-        return "MF"
-    if asset_type == "OPTION":
-        return "Opt"
-    if asset_type == "EQUITY":
-        return "Stock"
-    return ""
+        base = "PFD"
+    elif "BDC" in desc:
+        base = "BDC"
+    elif "REIT" in desc:
+        base = "REIT"
+    elif asset_type == "COLLECTIVE_INVESTMENT":
+        base = "CEF" if "TRUST" in desc else "ETF"
+    elif asset_type == "MUTUAL_FUND":
+        base = "MF"
+    elif asset_type == "OPTION":
+        base = "Opt"
+    elif asset_type == "EQUITY":
+        base = "Stock"
+    return (
+        format_security_type(symbol, base) if base or sym in DRY_POWDER_SYMBOLS else ""
+    )
 
 
 DIVIDEND_FREQ_LABELS: dict[int, str] = {
@@ -117,6 +155,108 @@ def sanitize_sheet_title(name: str) -> str:
     return (cleaned or "Account")[:100]
 
 
+def build_summary_rows(
+    combined_tab: str = "Combined",
+    *,
+    accounts_tab: str = "Accounts",
+    account_rows: Sequence[Sequence[CellValue]] | None = None,
+) -> list[list[CellValue]]:
+    """Build live-formula rows for the ``Summary`` portfolio overview tab.
+
+    All metrics reference the ``Combined`` and ``Accounts`` tabs via Google
+    Sheets formulas so values stay automatically in sync with live prices,
+    dividend yields, and account cash balances.
+
+    Args:
+        combined_tab: Name of the combined holdings tab.
+        accounts_tab: Name of the accounts tab holding per-account cash balances.
+        account_rows: Optional ``Accounts`` rows (including header row) used to
+            populate the per-account Cash Balance breakdown table.
+
+    Returns:
+        Header row followed by portfolio summary metrics and optional per-account
+        cash balance table.
+    """
+    c_ref = f"'{combined_tab}'" if " " in combined_tab else combined_tab
+    a_ref = f"'{accounts_tab}'" if " " in accounts_tab else accounts_tab
+    mv_col = f"{c_ref}!$G$2:$G"
+    div_col = f"{c_ref}!$L$2:$L"
+    cash_col = f"{a_ref}!$D$2:$D"
+    rows: list[list[CellValue]] = [
+        list(SUMMARY_HEADERS),
+        [
+            "Total Portfolio Value",
+            f"=SUM({mv_col})",
+            f"Total Market Value across all holdings and cash in {combined_tab}",
+        ],
+        [
+            "Projected Annual Income",
+            (
+                f"=SUM(ARRAYFORMULA(IF(ISNUMBER({mv_col})*ISNUMBER({div_col}),"
+                f"{mv_col}*{div_col},0)))"
+            ),
+            f"Sum of Market Value x Dividend % across all holdings in {combined_tab}",
+        ],
+        [
+            "Current Effective Rate-of-Return",
+            "=IF(B2>0,B3/B2,0)",
+            "Projected Annual Income / Total Portfolio Value",
+        ],
+        [
+            "Combined Cash Balance",
+            f"=SUM({cash_col})",
+            f"Total uninvested cash across all accounts ({accounts_tab})",
+        ],
+    ]
+
+    if account_rows and len(account_rows) > 1:
+        entries: list[tuple[str, str]] = []
+        for r in account_rows[1:]:
+            if not r:
+                continue
+            acct_num = str(r[0]).strip()
+            acct_name = str(r[2]).strip() if len(r) > 2 else ""
+            if acct_num:
+                entries.append((acct_name or acct_num, acct_num))
+        entries.sort(key=lambda item: (item[0].upper(), item[1]))
+        if entries:
+            rows.append(["", "", ""])
+            rows.append(["Cash Balance by Account", "Cash Balance", "Account"])
+            first_data_row = len(rows) + 1
+            for display_name, acct_num in entries:
+                formula = (
+                    f'=IFERROR(INDEX({cash_col},MATCH("{acct_num}",'
+                    f"{a_ref}!$A$2:$A,0)),0)"
+                )
+                rows.append([display_name, formula, acct_num])
+            last_data_row = len(rows)
+            rows.append(
+                [
+                    "Combined",
+                    f"=SUM(B{first_data_row}:B{last_data_row})",
+                    "Total cash balance across all accounts",
+                ]
+            )
+    return rows
+
+
+def build_buy_sell_formula(row_idx: int) -> str:
+    """Return an account-specific Buy/Sell share-delta formula for Combined/Account.
+
+    For securities held across multiple accounts (e.g. ``SGOV``), allocates the
+    portfolio-wide share delta proportionally to each account's current share of
+    the symbol's total market value. For single-account holdings and unheld
+    recommended buys (symbol total market value == 0), the weight is ``1``.
+    """
+    sym_mv = f"SUMIF(Combined!$C$2:$C,C{row_idx},Combined!$G$2:$G)"
+    return (
+        f"=IF(AND(ISNUMBER(P{row_idx}),ISNUMBER(O{row_idx}),"
+        f"ISNUMBER(F{row_idx}),F{row_idx}>0),"
+        f"ROUND((((P{row_idx}-O{row_idx})*SUM(Combined!$G$2:$G))/F{row_idx})"
+        f'*IF({sym_mv}>0,G{row_idx}/{sym_mv},1),0),"")'
+    )
+
+
 def _fill_combined_formulas(
     rows: list[list[CellValue]],
     *,
@@ -127,12 +267,32 @@ def _fill_combined_formulas(
     tab_ids = symbol_tab_ids or {}
     for idx, row in enumerate(rows, start=2):
         raw_sym = str(row[2]).strip()
-        if raw_sym.upper() in tab_ids:
-            gid = tab_ids[raw_sym.upper()]
-            row[2] = f'=HYPERLINK("#gid={gid}","{raw_sym}")'
-        row[0] = (
-            f'=IFERROR(INDEX(Accounts!$C$2:$C,MATCH(B{idx},Accounts!$A$2:$A,0)),"")'
+        sym_upper = raw_sym.upper()
+        is_cash = sym_upper == CASH_SYMBOL
+        is_recommended = (
+            str(row[0]).strip() == RECOMMENDED_ACCOUNT_LABEL and not str(row[1]).strip()
         )
+        if not is_cash and sym_upper in tab_ids:
+            gid = tab_ids[sym_upper]
+            row[2] = f'=HYPERLINK("#gid={gid}","{raw_sym}")'
+        if not is_recommended:
+            row[0] = (
+                f'=IFERROR(INDEX(Accounts!$C$2:$C,MATCH(B{idx},Accounts!$A$2:$A,0)),"")'
+            )
+        if is_cash:
+            row[4] = (
+                f"=IFERROR(INDEX(Accounts!$D$2:$D,MATCH(B{idx},Accounts!$A$2:$A,0)),0)"
+            )
+            row[5] = 1
+            row[6] = f'=IF(AND(ISNUMBER(E{idx}),ISNUMBER(F{idx})),E{idx}*F{idx},"")'
+            row[13] = ""
+            row[14] = (
+                f"=IFERROR(SUMIF(Combined!$C$2:$C,C{idx},Combined!$G$2:$G)"
+                "/SUM(Combined!$G$2:$G),0)"
+            )
+            row[15] = ""
+            row[16] = ""
+            continue
         row[5] = f'=IFERROR(GOOGLEFINANCE(C{idx},"price"),"")'
         row[6] = f'=IF(AND(ISNUMBER(E{idx}),ISNUMBER(F{idx})),E{idx}*F{idx},"")'
         row[13] = (
@@ -146,10 +306,7 @@ def _fill_combined_formulas(
         if is_account_tab:
             lookup = f"INDEX(Combined!$P$2:$P,MATCH(C{idx},Combined!$C$2:$C,0))"
             row[15] = f'=IFERROR(IF({lookup}="","",{lookup}),"")'
-        row[16] = (
-            f"=IF(AND(ISNUMBER(P{idx}),ISNUMBER(O{idx}),ISNUMBER(F{idx}),F{idx}>0),"
-            f'ROUND(((P{idx}-O{idx})*SUM(Combined!$G$2:$G))/F{idx},0),"")'
-        )
+        row[16] = build_buy_sell_formula(idx)
 
 
 def _unique_tab_title(base: str, used: set[str]) -> str:
@@ -258,10 +415,12 @@ def extract_existing_positions(
             continue
         account = row[acct_idx].strip()
         symbol = row[sym_idx].strip()
+        if not account or symbol.upper() == CASH_SYMBOL:
+            continue
         qty = _parse_sheet_number(row[qty_idx])
         raw_basis = row[basis_idx] if basis_idx < len(row) else ""
         basis = _parse_sheet_number(raw_basis)
-        if account and symbol and qty is not None:
+        if symbol and qty is not None and qty > 0:
             positions[(account, symbol)] = (qty, basis)
     return positions
 
@@ -339,10 +498,39 @@ def extract_existing_target_percents(
         if max(sym_idx, target_idx) >= len(row):
             continue
         sym = row[sym_idx].strip().upper()
+        if not sym or sym == CASH_SYMBOL:
+            continue
         pct = _parse_sheet_percent(row[target_idx])
-        if sym and pct is not None and sym not in targets:
+        if pct is not None and sym not in targets:
             targets[sym] = pct
     return targets
+
+
+def extract_existing_symbol_types(rows: Sequence[Sequence[str]]) -> dict[str, str]:
+    """Read existing ``Symbol -> Type`` labels from Combined.
+
+    Args:
+        rows: Raw rows returned from the ``Combined`` tab (including header row).
+
+    Returns:
+        Mapping of uppercase symbol to non-empty ``Type`` label.
+    """
+    if not rows:
+        return {}
+    header = _normalize_header(rows[0])
+    if "Symbol" not in header or "Type" not in header:
+        return {}
+    sym_idx = header.index("Symbol")
+    type_idx = header.index("Type")
+    out: dict[str, str] = {}
+    for row in rows[1:]:
+        if max(sym_idx, type_idx) >= len(row):
+            continue
+        sym = row[sym_idx].strip().upper()
+        sec_type = row[type_idx].strip()
+        if sym and sec_type and sym not in out:
+            out[sym] = sec_type
+    return out
 
 
 def _format_date(raw: Any) -> str:
@@ -580,6 +768,147 @@ def _position_row(
     ]
 
 
+def _account_cash_balance(sa: Mapping[str, Any]) -> float:
+    """Return uninvested cash + money market sweep balance from Schwab account data."""
+    cb = sa.get("currentBalances") or {}
+    if not isinstance(cb, Mapping):
+        return 0.0
+    raw_cash = cb.get("cashBalance") or 0.0
+    raw_mmf = cb.get("moneyMarketFund") or 0.0
+    try:
+        return round(float(raw_cash) + float(raw_mmf), 2)
+    except TypeError, ValueError:
+        return 0.0
+
+
+def _cash_row(account_label: str) -> list[CellValue]:
+    return [
+        "",  # Filled with =INDEX/MATCH lookup into Accounts.
+        account_label,
+        CASH_SYMBOL,
+        "Cash",
+        0.0,  # Filled with live =INDEX/MATCH into Accounts Cash Balance.
+        1,
+        "",  # Filled with =E*F formula.
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",  # Filled with Portfolio Percent formula.
+        "",
+        "",
+    ]
+
+
+def _recommended_row(
+    symbol: str,
+    target_pct: float,
+    *,
+    fundamentals: Mapping[str, Mapping[str, Any]],
+    fetched_navs: Mapping[str, float],
+    descriptions: Mapping[str, str],
+    nav_types: Mapping[str, str],
+    existing_symbol_types: Mapping[str, str],
+) -> list[CellValue]:
+    sym_upper = symbol.upper()
+    div_period, ex_date, pay_date, div_pct = _dividend_fields(
+        fundamentals.get(sym_upper, {})
+    )
+    nav: float | str = fetched_navs.get(sym_upper, "")
+    sec_type = format_security_type(
+        sym_upper,
+        existing_symbol_types.get(sym_upper)
+        or classify_security_type(
+            sym_upper,
+            "",
+            description=descriptions.get(sym_upper, ""),
+            nav_type=nav_types.get(sym_upper, ""),
+        ),
+    )
+    return [
+        RECOMMENDED_ACCOUNT_LABEL,
+        "",
+        sym_upper,
+        sec_type,
+        0,
+        "",  # Filled with =GOOGLEFINANCE formula.
+        "",  # Filled with =Quantity*Price formula.
+        "",
+        div_period,
+        ex_date,
+        pay_date,
+        div_pct,
+        nav,
+        "",  # Filled with Premium/Discount formula.
+        "",  # Filled with Portfolio Percent formula.
+        round(target_pct, 2),
+        "",  # Filled with Buy/Sell formula.
+    ]
+
+
+def _append_recommended_rows(
+    combined_data: list[list[CellValue]],
+    target_lookup: Mapping[str, float],
+    held_symbols: set[str],
+    *,
+    fundamentals: Mapping[str, Mapping[str, Any]],
+    fetched_navs: Mapping[str, float],
+    descriptions: Mapping[str, str],
+    nav_types: Mapping[str, str],
+    existing_symbol_types: Mapping[str, str],
+) -> None:
+    for sym in sorted(target_lookup):
+        sym_upper = sym.upper()
+        if (
+            sym_upper in held_symbols
+            or sym_upper in ("SGOV", CASH_SYMBOL)
+            or target_lookup[sym] <= 0
+        ):
+            continue
+        combined_data.append(
+            _recommended_row(
+                sym_upper,
+                target_lookup[sym],
+                fundamentals=fundamentals,
+                fetched_navs=fetched_navs,
+                descriptions=descriptions,
+                nav_types=nav_types,
+                existing_symbol_types=existing_symbol_types,
+            )
+        )
+
+
+def _build_account_tabs(
+    account_data: Sequence[Sequence[CellValue]],
+    combined_data: Sequence[Sequence[CellValue]],
+    cash_rows_by_account: Mapping[str, list[CellValue]],
+    symbol_tab_ids: Mapping[str, int] | None,
+) -> dict[str, list[list[CellValue]]]:
+    by_account_label: dict[str, list[list[CellValue]]] = {}
+    for row in combined_data:
+        by_account_label.setdefault(str(row[1]), []).append(list(row))
+
+    used_titles: set[str] = {"Summary", "Candidates", "Accounts", "Combined"}
+    account_tabs: dict[str, list[list[CellValue]]] = {}
+    for acct_row in account_data:
+        label = str(acct_row[0])
+        acct_name = str(acct_row[2])
+        tab_rows = [list(r) for r in by_account_label.get(label, [])]
+        if not tab_rows:
+            continue
+        if label in cash_rows_by_account:
+            tab_rows.append(list(cash_rows_by_account[label]))
+        tab_title = _unique_tab_title(acct_name or label, used_titles)
+        _fill_combined_formulas(
+            tab_rows, symbol_tab_ids=symbol_tab_ids, is_account_tab=True
+        )
+        account_tabs[tab_title] = [list(COMBINED_HEADERS), *tab_rows]
+    return account_tabs
+
+
 def build_snapshot(
     accounts: list[dict[str, Any]],
     *,
@@ -594,6 +923,7 @@ def build_snapshot(
     descriptions: Mapping[str, str] | None = None,
     nav_types: Mapping[str, str] | None = None,
     existing_targets: Mapping[str, float] | None = None,
+    existing_symbol_types: Mapping[str, str] | None = None,
     symbol_tab_ids: Mapping[str, int] | None = None,
 ) -> PortfolioSnapshot:
     """Convert raw Schwab account payloads into Accounts and Combined tables.
@@ -614,6 +944,8 @@ def build_snapshot(
         nav_types: Optional mapping of uppercase symbol to ``CEF`` or ``BDC``.
         existing_targets: Optional prior ``symbol -> target_pct`` decimals
             preserved from ``Combined``.
+        existing_symbol_types: Optional prior ``symbol -> Type`` labels used
+            for unheld ``Recommended`` rows.
         symbol_tab_ids: Optional mapping of uppercase symbol to Google Sheet
             ``sheetId`` (gid) so symbols render as clickable links to their tabs.
 
@@ -629,8 +961,11 @@ def build_snapshot(
     desc_lookup = descriptions or {}
     nav_type_lookup = nav_types or {}
     target_lookup = existing_targets or {}
+    type_lookup = existing_symbol_types or {}
     account_data: list[list[CellValue]] = []
     combined_data: list[list[CellValue]] = []
+    cash_rows_by_account: dict[str, list[CellValue]] = {}
+    held_symbols: set[str] = set()
 
     for entry in accounts:
         sa = entry.get("securitiesAccount") or {}
@@ -639,11 +974,19 @@ def build_snapshot(
         acct_type = str(sa.get("type") or "")
         acct_name = names.get(label, "")
         display_name = acct_name or label
+        cash_balance = _account_cash_balance(sa)
         positions = sa.get("positions") or []
         acct_basis = basis_lookup.get(raw_number, {})
 
-        account_data.append([label, acct_type, acct_name])
+        account_data.append([label, acct_type, acct_name, cash_balance])
+        if cash_balance > 0:
+            cash_rows_by_account[label] = _cash_row(label)
         for pos in positions:
+            sym_upper = (
+                str((pos.get("instrument") or {}).get("symbol") or "").strip().upper()
+            )
+            if sym_upper:
+                held_symbols.add(sym_upper)
             combined_data.append(
                 _position_row(
                     label,
@@ -660,29 +1003,29 @@ def build_snapshot(
                 )
             )
 
+    position_count = len(combined_data)
     account_data.sort(key=lambda row: str(row[0]))
     combined_data.sort(key=lambda row: (str(row[1]), str(row[2])))
 
-    # Group rows per account in Accounts order with tab-local formulas.
-    by_account_label: dict[str, list[list[CellValue]]] = {}
-    for row in combined_data:
-        by_account_label.setdefault(str(row[1]), []).append(list(row))
-
-    used_titles: set[str] = {"Candidates", "Accounts", "Combined"}
-    account_tabs: dict[str, list[list[CellValue]]] = {}
+    account_tabs = _build_account_tabs(
+        account_data, combined_data, cash_rows_by_account, symbol_tab_ids
+    )
     for acct_row in account_data:
         label = str(acct_row[0])
-        acct_name = str(acct_row[2])
-        tab_rows = [list(r) for r in by_account_label.get(label, [])]
-        if not tab_rows:
-            continue
-        tab_title = _unique_tab_title(acct_name or label, used_titles)
-        _fill_combined_formulas(
-            tab_rows, symbol_tab_ids=symbol_tab_ids, is_account_tab=True
-        )
-        account_tabs[tab_title] = [list(COMBINED_HEADERS), *tab_rows]
+        if label in cash_rows_by_account:
+            combined_data.append(list(cash_rows_by_account[label]))
 
-    # Fill live formulas on Combined now that row numbers are finalized.
+    _append_recommended_rows(
+        combined_data,
+        target_lookup,
+        held_symbols,
+        fundamentals=fund_lookup,
+        fetched_navs=fetched_nav_lookup,
+        descriptions=desc_lookup,
+        nav_types=nav_type_lookup,
+        existing_symbol_types=type_lookup,
+    )
+
     _fill_combined_formulas(
         combined_data, symbol_tab_ids=symbol_tab_ids, is_account_tab=False
     )
@@ -691,6 +1034,6 @@ def build_snapshot(
         combined_rows=[list(COMBINED_HEADERS), *combined_data],
         account_rows=[list(ACCOUNTS_HEADERS), *account_data],
         account_count=len(account_data),
-        position_count=len(combined_data),
+        position_count=position_count,
         account_tabs=account_tabs,
     )

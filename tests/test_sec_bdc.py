@@ -212,3 +212,20 @@ def test_parse_bdc_overrides_rows_converts_pct_currency_and_text() -> None:
         "Stable (3.2% vs 3.1%)",
         "BDC Overrides (10-Q p.55)",
     )
+
+
+def test_derive_ex_pik_coverage_computes_fallback_without_overwriting() -> None:
+    """Derives Ex-PIK coverage from GAAP NII coverage and PIK % when missing."""
+    from findata.sec_bdc import derive_ex_pik_coverage
+
+    tslx: dict[str, tuple[str | int | float, str]] = {
+        "Normalized Core NII Coverage": (1.0688, "SEC XBRL GAAP NII (2026-09-30)"),
+        "PIK % of Total Investment Income": (0.064, "SEC 10-Q/8-K (agy AI cached)"),
+    }
+    assert derive_ex_pik_coverage(tslx) is True
+    assert tslx["Ex-PIK Cash NII Coverage"] == (
+        1.0004,
+        "Derived (SEC 10-Q/8-K (agy AI cached))",
+    )
+    # Does not overwrite an already-populated numeric Ex-PIK value.
+    assert derive_ex_pik_coverage(tslx) is False

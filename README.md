@@ -58,16 +58,16 @@ Key flags:
 Runs the two-stage candidate screener across the editable `Universe` tab: scores all active BDCs, CEFs (by peer sleeve), and preferreds/baby bonds; updates `Candidates` (with clickable symbol links to every detail tab) and `Economic Data` (`Average BDC 14-Day RSI`, `Average BDC Discount / Premium`); creates/updates detail tabs for unheld candidates without altering held position tabs; and optionally runs Stage 2 deep SEC/AI extraction on the top unheld triggers plus any ticker marked `Review = Yes`.
 
 ```bash
-# Fast Stage 1 quantitative screen only (zero AI calls):
+# Stage 1 + Stage 2 deep extraction on top 12 unheld triggers (default, cached):
 ./scripts/screen-candidates.sh --verbose
 
-# Stage 1 + Stage 2 deep extraction on top 5 unheld triggers (and Review=Yes):
-./scripts/screen-candidates.sh --verbose --deep-top 5
+# Fast Stage 1 quantitative screen only (zero AI calls):
+./scripts/screen-candidates.sh --deep-top 0 --verbose
 ```
 
 Key flags:
 - `-v, --verbose` — Report step-by-step screening progress (off by default).
-- `--deep-top N` — Run cached Stage 2 SEC/AI extraction on top `N` unheld `BUY TRIGGER`/`WATCH` candidates (default: `0`).
+- `--deep-top N` — Run cached Stage 2 SEC/AI extraction on top `N` unheld `BUY TRIGGER`/`WATCH` candidates (default: `12`).
 - `--skip-ai` — Skip `agy` AI extraction even when `--deep-top > 0`.
 - `--dry-run` — Score and summarize without writing to Google Sheets.
 
@@ -89,7 +89,7 @@ Key flags:
 ### 5. `./scripts/run-investment-committee.sh` (`findata advise` / `findata-advise`)
 End-to-end automated Investment Committee runner:
 1. Runs `./scripts/load-holdings.sh` to refresh `Portfolio Tracker`,
-2. Exports a frozen `sha256`-hashed packet (default: all held non-`SGOV` symbols + top 3 unheld `BUY TRIGGER`s),
+2. Exports a frozen `sha256`-hashed packet (default: all held non-dry-powder symbols + top 10 sleeve-diversified unheld `BUY TRIGGER`s),
 3. Invokes `agy` with the `investment-committee` skill,
 4. Writes recommended integer `Target %` values back to `Portfolio Tracker` (`Combined` col P — automatically calculating `Buy\n/Sell` share deltas and syncing across all Account tabs; disable with `--skip-sheet-update`),
 5. Renders a styled, chronologically sortable PDF with a Table of Contents (`YYYY-MM-DD_HHMMSS_Investment-Committee-Advice.pdf`, archived locally under `~/.local/state/findata/reports/`),
@@ -109,7 +109,7 @@ End-to-end automated Investment Committee runner:
 Key flags:
 - `-v, --verbose` — Stream step-by-step progress including `load-holdings.sh --verbose` (off by default).
 - `--symbols SYMS` — Explicit comma-separated tickers (defaults to all held non-`SGOV` positions + `--top-triggers`).
-- `--top-triggers N` — Unheld `BUY TRIGGER` candidates to include when `--symbols` is omitted (default: `3`).
+- `--top-triggers N` — Sleeve-diversified unheld `BUY TRIGGER` candidates to include when `--symbols` is omitted (default: `10`).
 - `--skip-load` — Skip running `./scripts/load-holdings.sh` before analysis.
 - `--model MODEL` / `--effort {low,medium,high,xhigh}` — Override `agy` model and reasoning effort (defaults: `gemini-4-neon-high` and `high`).
 - `--timeout SECONDS` — Timeout for the `agy` run (default: `600`).

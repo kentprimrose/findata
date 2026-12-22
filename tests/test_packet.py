@@ -136,3 +136,33 @@ def test_build_packet_markdown_includes_sha_dry_powder_peers_and_trust() -> None
         "| Tier 1 — BDC Buzz | CNN Fear & Greed | 67.7 (Greed) | Derived Proxy | T3 |"
         in md1
     )
+
+
+def test_select_sleeve_diversified_triggers_picks_each_sleeve_first() -> None:
+    """Sleeve-diversified selection picks top unheld trigger per sleeve first."""
+    from findata.packet import select_sleeve_diversified_triggers
+
+    rows = [
+        ["Rank", "Signal", "Score", "Symbol", "Held", "Sleeve"],
+        ["1", "BUY TRIGGER", "100", "MSDL", "No", "BDC"],
+        ["2", "BUY TRIGGER", "100", "TSLX", "No", "BDC"],
+        ["3", "BUY TRIGGER", "98", "OBDC", "No", "BDC"],
+        ["4", "BUY TRIGGER", "95", "EFC-C", "No", "Fixed Income: mREIT Pref"],
+        ["5", "BUY TRIGGER", "94", "UTG", "No", "CEF: Utilities / Infra"],
+        ["6", "BUY TRIGGER", "90", "GBAB", "No", "CEF: Taxable Muni"],
+        ["7", "BUY TRIGGER", "100", "BXSL", "Yes", "BDC"],
+    ]
+    assert select_sleeve_diversified_triggers(rows, 4) == [
+        "MSDL",
+        "EFC-C",
+        "UTG",
+        "GBAB",
+    ]
+    assert select_sleeve_diversified_triggers(rows, 6) == [
+        "MSDL",
+        "EFC-C",
+        "UTG",
+        "GBAB",
+        "TSLX",
+        "OBDC",
+    ]

@@ -84,6 +84,7 @@ def test_build_snapshot_uses_account_names_cost_basis_and_formula() -> None:
             "securitiesAccount": {
                 "accountNumber": "99998888",
                 "type": "MARGIN",
+                "currentBalances": {"cashBalance": 125.5, "moneyMarketFund": 10.25},
                 "positions": [
                     {
                         "instrument": {
@@ -134,8 +135,8 @@ def test_build_snapshot_uses_account_names_cost_basis_and_formula() -> None:
     assert list(snapshot.account_tabs) == ["Taxable Margin"]
     assert snapshot.account_rows == [
         ACCOUNTS_HEADERS,
-        ["****2222", "CASH", ""],
-        ["****8888", "MARGIN", "Taxable Margin"],
+        ["****2222", "CASH", "", 0.0],
+        ["****8888", "MARGIN", "Taxable Margin", 135.75],
     ]
     assert snapshot.combined_rows[0] == COMBINED_HEADERS
     assert snapshot.combined_rows[1] == [
@@ -156,8 +157,16 @@ def test_build_snapshot_uses_account_names_cost_basis_and_formula() -> None:
         "=IFERROR(SUMIF(Combined!$C$2:$C,C2,Combined!$G$2:$G)/SUM(Combined!$G$2:$G),0)",
         0.12,
         "=IF(AND(ISNUMBER(P2),ISNUMBER(O2),ISNUMBER(F2),F2>0),"
-        'ROUND(((P2-O2)*SUM(Combined!$G$2:$G))/F2,0),"")',
+        "ROUND((((P2-O2)*SUM(Combined!$G$2:$G))/F2)"
+        "*IF(SUMIF(Combined!$C$2:$C,C2,Combined!$G$2:$G)>0,"
+        'G2/SUMIF(Combined!$C$2:$C,C2,Combined!$G$2:$G),1),0),"")',
     ]
+    # Cash row for ****8888 (cash + MMF = 135.75 > 0) appears in Combined & Account.
+    assert snapshot.combined_rows[2][2] == "CASH"
+    assert snapshot.combined_rows[2][3] == "Cash"
+    assert snapshot.combined_rows[2][5] == 1
+    assert snapshot.combined_rows[2][16] == ""
+    assert snapshot.account_tabs["Taxable Margin"][2][2] == "CASH"
     acct_row = snapshot.account_tabs["Taxable Margin"][1]
     assert acct_row[2] == '=HYPERLINK("#gid=424242","VTI")'
     assert acct_row[14] == (
@@ -166,7 +175,9 @@ def test_build_snapshot_uses_account_names_cost_basis_and_formula() -> None:
     assert "Combined!$P$2:$P" in str(acct_row[15])
     assert acct_row[16] == (
         "=IF(AND(ISNUMBER(P2),ISNUMBER(O2),ISNUMBER(F2),F2>0),"
-        'ROUND(((P2-O2)*SUM(Combined!$G$2:$G))/F2,0),"")'
+        "ROUND((((P2-O2)*SUM(Combined!$G$2:$G))/F2)"
+        "*IF(SUMIF(Combined!$C$2:$C,C2,Combined!$G$2:$G)>0,"
+        'G2/SUMIF(Combined!$C$2:$C,C2,Combined!$G$2:$G),1),0),"")'
     )
 
 
@@ -188,8 +199,17 @@ def test_classify_security_type() -> None:
     )
     assert classify_security_type("BBDC", "EQUITY", nav_type="BDC") == "BDC"
     assert (
-        classify_security_type("SGOV", "COLLECTIVE_INVESTMENT", "ISHR 0-3 MN") == "ETF"
+        classify_security_type("SGOV", "COLLECTIVE_INVESTMENT", "ISHR 0-3 MN")
+        == "ETF (rsv)"
     )
+    assert classify_security_type("JAAA", "COLLECTIVE_INVESTMENT", "AAA CLO") == (
+        "ETF (rsv)"
+    )
+    assert classify_security_type("VTI", "COLLECTIVE_INVESTMENT", "Vanguard") == "ETF"
+    from findata.holdings import format_security_type
+
+    assert format_security_type("JAAA", "ETF (Staging)") == "ETF (rsv)"
+    assert format_security_type("BXSL", "BDC") == "BDC"
     assert classify_security_type("EFC-B", "EQUITY", "") == "PFD"
     assert (
         classify_security_type("OXSQH", "EQUITY", "Oxford Square 7.75% 07/31/2030 PFD")
@@ -251,6 +271,7 @@ def test_positions_needing_cost_basis_only_flags_changed_or_missing() -> None:
             "securitiesAccount": {
                 "accountNumber": "99998888",
                 "type": "MARGIN",
+                "currentBalances": {"cashBalance": 125.5, "moneyMarketFund": 10.25},
                 "positions": [
                     {
                         "instrument": {"symbol": "VTI"},
@@ -290,6 +311,7 @@ def test_build_snapshot_reuses_existing_cost_basis_for_unchanged() -> None:
             "securitiesAccount": {
                 "accountNumber": "99998888",
                 "type": "MARGIN",
+                "currentBalances": {"cashBalance": 125.5, "moneyMarketFund": 10.25},
                 "positions": [
                     {
                         "instrument": {"symbol": "VTI", "assetType": "EQUITY"},
@@ -312,14 +334,83 @@ def test_build_snapshot_reuses_existing_cost_basis_for_unchanged() -> None:
         existing_positions={("****8888", "VTI"): (10.0, 1800.25)},
     )
     by_symbol = {row[2]: row[7] for row in snapshot.combined_rows[1:]}
-    assert by_symbol == {"VTI": 1800.25, "SPY": 3500.0}
+    assert by_symbol == {"VTI": 1800.25, "SPY": 3500.0, "CASH": ""}
     assert list(snapshot.account_tabs) == ["Taxable"]
     tab_rows = snapshot.account_tabs["Taxable"]
     assert tab_rows[0] == COMBINED_HEADERS
-    assert len(tab_rows) == 3
+    assert len(tab_rows) == 4
     assert tab_rows[1][0] == (
         '=IFERROR(INDEX(Accounts!$C$2:$C,MATCH(B2,Accounts!$A$2:$A,0)),"")'
     )
     assert tab_rows[2][0] == (
         '=IFERROR(INDEX(Accounts!$C$2:$C,MATCH(B3,Accounts!$A$2:$A,0)),"")'
     )
+
+
+def test_build_summary_rows_uses_live_combined_formulas() -> None:
+    """Summary tab includes portfolio metrics and per-account + combined cash."""
+    from findata.holdings import SUMMARY_HEADERS, build_summary_rows
+
+    acct_rows = [
+        ACCOUNTS_HEADERS,
+        ["****9860", "MARGIN", "Trad IRA Lisa", 76.0],
+        ["****1820", "MARGIN", "Roth IRA Kent", 29.01],
+    ]
+    rows = build_summary_rows(account_rows=acct_rows)
+    assert rows[0] == SUMMARY_HEADERS
+    assert rows[1][0] == "Total Portfolio Value"
+    assert rows[1][1] == "=SUM(Combined!$G$2:$G)"
+    assert rows[2][0] == "Projected Annual Income"
+    assert "Combined!$G$2:$G" in str(rows[2][1])
+    assert "Combined!$L$2:$L" in str(rows[2][1])
+    assert "ISNUMBER" in str(rows[2][1])
+    assert rows[3][0] == "Current Effective Rate-of-Return"
+    assert rows[3][1] == "=IF(B2>0,B3/B2,0)"
+    assert rows[4][0] == "Combined Cash Balance"
+    assert rows[4][1] == "=SUM(Accounts!$D$2:$D)"
+    assert rows[6] == ["Cash Balance by Account", "Cash Balance", "Account"]
+    # Sorted alphabetically by display name: Roth IRA Kent then Trad IRA Lisa.
+    assert rows[7][0] == "Roth IRA Kent"
+    assert 'MATCH("****1820",Accounts!$A$2:$A,0)' in str(rows[7][1])
+    assert rows[8][0] == "Trad IRA Lisa"
+    assert 'MATCH("****9860",Accounts!$A$2:$A,0)' in str(rows[8][1])
+    assert rows[9][0] == "Combined"
+    assert rows[9][1] == "=SUM(B8:B9)"
+
+
+def test_build_snapshot_includes_unheld_recommended_buys_in_combined() -> None:
+    """Unheld symbols with Target % > 0 appear as Recommended rows in Combined."""
+    accounts = [
+        {
+            "securitiesAccount": {
+                "accountNumber": "99998888",
+                "type": "MARGIN",
+                "positions": [
+                    {
+                        "instrument": {"symbol": "BXSL", "assetType": "EQUITY"},
+                        "longQuantity": 100,
+                        "shortQuantity": 0,
+                    }
+                ],
+            }
+        }
+    ]
+    snapshot = build_snapshot(
+        accounts,
+        account_names={"****8888": "Roth IRA Kent"},
+        existing_targets={"BXSL": 0.05, "TSLX": 0.04, "PDI": 0.0},
+        existing_symbol_types={"TSLX": "BDC"},
+        symbol_tab_ids={"BXSL": 111, "TSLX": 222},
+    )
+    # BXSL (held) + TSLX (Recommended, Target 4%); PDI (0%) excluded.
+    assert len(snapshot.combined_rows) == 3
+    rec = snapshot.combined_rows[2]
+    assert rec[0] == "Recommended"
+    assert rec[1] == ""
+    assert rec[2] == '=HYPERLINK("#gid=222","TSLX")'
+    assert rec[3] == "BDC"
+    assert rec[4] == 0
+    assert rec[15] == 0.04
+    assert "ROUND((((P3-O3)*SUM(Combined!$G$2:$G))/F3)" in str(rec[16])
+    # Recommended rows stay out of individual account tabs.
+    assert len(snapshot.account_tabs["Roth IRA Kent"]) == 2

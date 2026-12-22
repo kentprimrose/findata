@@ -240,3 +240,10 @@ def test_score_cef_and_fixed_income_and_stage2_selection() -> None:
     assert "Tier 1" in s2 and "NA 0.8% FV" in s2 and "1L 91%" in s2
     # Monthly-paying BDC ($1.23 annual, divFreq=12) normalizes to $0.3075 quarterly.
     assert quarterly_div_per_share({"divAmount": 1.23, "divFreq": 12}) == 0.3075
+
+
+def test_screen_parser_defaults_deep_top_to_12() -> None:
+    """Screener CLI defaults --deep-top to 12."""
+    from findata.screener import _build_screen_parser
+
+    assert _build_screen_parser().parse_args([]).deep_top == 12
