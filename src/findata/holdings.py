@@ -215,11 +215,12 @@ def build_buy_sell_formula(row_idx: int) -> str:
     recommended buys (symbol total market value == 0), the weight is ``1``.
     """
     sym_mv = f"SUMIF(Combined!$C$2:$C,C{row_idx},Combined!$G$2:$G)"
+    sym_cnt = f"MAX(1,COUNTIF(Combined!$C$2:$C,C{row_idx}))"
     return (
         f"=IF(AND(ISNUMBER(P{row_idx}),ISNUMBER(O{row_idx}),"
         f"ISNUMBER(F{row_idx}),F{row_idx}>0),"
         f"ROUND((((P{row_idx}-O{row_idx})*SUM(Combined!$G$2:$G))/F{row_idx})"
-        f'*IF({sym_mv}>0,G{row_idx}/{sym_mv},1),0),"")'
+        f'*IF({sym_mv}>0,G{row_idx}/{sym_mv},1/{sym_cnt}),0),"")'
     )
 
 
@@ -235,13 +236,14 @@ def _fill_combined_formulas(
         raw_sym = str(row[2]).strip()
         sym_upper = raw_sym.upper()
         is_cash = sym_upper == CASH_SYMBOL
-        is_recommended = (
-            str(row[0]).strip() == RECOMMENDED_ACCOUNT_LABEL and not str(row[1]).strip()
+        acct_num = str(row[1]).strip()
+        is_legacy_recommended = (
+            str(row[0]).strip() == RECOMMENDED_ACCOUNT_LABEL and not acct_num
         )
         if not is_cash and sym_upper in tab_ids:
             gid = tab_ids[sym_upper]
             row[2] = f'=HYPERLINK("#gid={gid}","{raw_sym}")'
-        if not is_recommended:
+        if not is_legacy_recommended and acct_num:
             row[0] = (
                 f'=IFERROR(INDEX(Accounts!$C$2:$C,MATCH(B{idx},Accounts!$A$2:$A,0)),"")'
             )
@@ -470,6 +472,148 @@ def extract_existing_target_percents(
         if pct is not None and sym not in targets:
             targets[sym] = pct
     return targets
+
+
+def resolve_account_label(
+    account_ref: str,
+    account_names: Mapping[str, str],
+    valid_labels: Collection[str],
+) -> str | None:
+    """Resolve an account name or masked account number to its ``Account Num`` label.
+
+    Rejects empty strings and the legacy ``Recommended`` placeholder label.
+
+    Args:
+        account_ref: Account name (e.g. ``Roth IRA Kent``) or masked label.
+        account_names: Mapping of ``Account Num`` label to display name.
+        valid_labels: Known valid ``Account Num`` labels from the ``Accounts`` tab.
+
+    Returns:
+        Matched ``Account Num`` label, or ``None`` if no valid account matches.
+    """
+    cleaned = account_ref.strip()
+    if not cleaned or cleaned.lower() == RECOMMENDED_ACCOUNT_LABEL.lower():
+        return None
+    if cleaned in valid_labels:
+        return cleaned
+    cleaned_lower = cleaned.lower()
+    for label, name in account_names.items():
+        if label.strip().lower() == cleaned_lower and label in valid_labels:
+            return label
+        if name.strip().lower() == cleaned_lower and label in valid_labels:
+            return label
+    return None
+
+
+def normalize_recommended_accounts(
+    symbol: str,
+    accounts: str | Sequence[str] | None,
+    *,
+    account_names: Mapping[str, str],
+    valid_labels: Sequence[str],
+) -> list[str]:
+    """Resolve and enforce single- vs multi-account rules for a recommended symbol.
+
+    Dry-powder reserve securities (``DRY_POWDER_SYMBOLS``) may be allocated to
+    multiple accounts; all other securities are constrained to a single account.
+
+    Args:
+        symbol: Ticker symbol.
+        accounts: Requested account name/label or sequence of them.
+        account_names: Mapping of ``Account Num`` label to display name.
+        valid_labels: Ordered sequence of valid ``Account Num`` labels.
+
+    Returns:
+        Deduplicated list of resolved ``Account Num`` labels (empty only if no
+        valid accounts exist).
+    """
+    raw_items: list[str]
+    if accounts is None:
+        raw_items = []
+    elif isinstance(accounts, str):
+        raw_items = [accounts]
+    else:
+        raw_items = list(accounts)
+
+    resolved: list[str] = []
+    valid_set = set(valid_labels)
+    for item in raw_items:
+        label = resolve_account_label(item, account_names, valid_set)
+        if label and label not in resolved:
+            resolved.append(label)
+
+    if not resolved and valid_labels:
+        resolved = [valid_labels[0]]
+
+    if symbol.strip().upper() not in DRY_POWDER_SYMBOLS:
+        return resolved[:1]
+    return resolved
+
+
+def _resolve_row_account(
+    row: Sequence[str],
+    num_idx: int,
+    name_idx: int,
+    name_to_label: Mapping[str, str],
+) -> str | None:
+    acct_num = row[num_idx].strip() if 0 <= num_idx < len(row) else ""
+    acct_name = row[name_idx].strip() if 0 <= name_idx < len(row) else ""
+    if acct_num and acct_num.lower() != RECOMMENDED_ACCOUNT_LABEL.lower():
+        return acct_num
+    if acct_name and acct_name.lower() != RECOMMENDED_ACCOUNT_LABEL.lower():
+        return name_to_label.get(acct_name.lower(), acct_name)
+    return None
+
+
+def extract_existing_recommended_accounts(
+    rows: Sequence[Sequence[str]],
+    *,
+    account_names: Mapping[str, str] | None = None,
+) -> dict[str, list[str]]:
+    """Read existing ``Symbol -> [Account Num]`` allocations for unheld rows.
+
+    Identifies unheld recommended rows by ``Quantity == 0`` (ignoring ``CASH``
+    and the legacy ``Recommended`` placeholder). Non-dry-powder symbols are
+    constrained to a single account label.
+
+    Args:
+        rows: Raw rows returned from the ``Combined`` tab (including header row).
+        account_names: Optional mapping of ``Account Num`` label to display name
+            used to resolve rows that only carry an ``Account Name``.
+
+    Returns:
+        Mapping of uppercase symbol to deduplicated list of account identifiers.
+    """
+    if not rows:
+        return {}
+    header = _normalize_header(rows[0])
+    if "Symbol" not in header or "Quantity" not in header:
+        return {}
+    sym_idx = header.index("Symbol")
+    qty_idx = header.index("Quantity")
+    num_idx = header.index("Account Num") if "Account Num" in header else -1
+    name_idx = header.index("Account Name") if "Account Name" in header else -1
+    if num_idx < 0 and name_idx < 0:
+        return {}
+
+    name_to_label = {
+        name.strip().lower(): label.strip()
+        for label, name in (account_names or {}).items()
+        if name.strip() and label.strip()
+    }
+    allocated: dict[str, list[str]] = {}
+    for row in rows[1:]:
+        sym = row[sym_idx].strip().upper() if sym_idx < len(row) else ""
+        qty = _parse_sheet_number(row[qty_idx]) if qty_idx < len(row) else None
+        if not sym or sym == CASH_SYMBOL or qty is None or qty != 0:
+            continue
+        resolved = _resolve_row_account(row, num_idx, name_idx, name_to_label)
+        if not resolved:
+            continue
+        bucket = allocated.setdefault(sym, [])
+        if resolved not in bucket and (sym in DRY_POWDER_SYMBOLS or not bucket):
+            bucket.append(resolved)
+    return allocated
 
 
 def extract_existing_symbol_types(rows: Sequence[Sequence[str]]) -> dict[str, str]:
@@ -773,6 +917,7 @@ def _recommended_row(
     symbol: str,
     target_pct: float,
     *,
+    account_label: str,
     fundamentals: Mapping[str, Mapping[str, Any]],
     fetched_navs: Mapping[str, float],
     descriptions: Mapping[str, str],
@@ -795,8 +940,8 @@ def _recommended_row(
         ),
     )
     return [
-        RECOMMENDED_ACCOUNT_LABEL,
-        "",
+        "" if account_label else RECOMMENDED_ACCOUNT_LABEL,
+        account_label,
         sym_upper,
         sec_type,
         0,
@@ -820,6 +965,9 @@ def _append_recommended_rows(
     target_lookup: Mapping[str, float],
     held_symbols: set[str],
     *,
+    recommended_accounts: Mapping[str, str | Sequence[str]],
+    account_names: Mapping[str, str],
+    valid_account_labels: Sequence[str],
     fundamentals: Mapping[str, Mapping[str, Any]],
     fetched_navs: Mapping[str, float],
     descriptions: Mapping[str, str],
@@ -834,17 +982,25 @@ def _append_recommended_rows(
             or target_lookup[sym] <= 0
         ):
             continue
-        combined_data.append(
-            _recommended_row(
-                sym_upper,
-                target_lookup[sym],
-                fundamentals=fundamentals,
-                fetched_navs=fetched_navs,
-                descriptions=descriptions,
-                nav_types=nav_types,
-                existing_symbol_types=existing_symbol_types,
+        labels = normalize_recommended_accounts(
+            sym_upper,
+            recommended_accounts.get(sym_upper),
+            account_names=account_names,
+            valid_labels=valid_account_labels,
+        ) or [""]
+        for label in labels:
+            combined_data.append(
+                _recommended_row(
+                    sym_upper,
+                    target_lookup[sym],
+                    account_label=label,
+                    fundamentals=fundamentals,
+                    fetched_navs=fetched_navs,
+                    descriptions=descriptions,
+                    nav_types=nav_types,
+                    existing_symbol_types=existing_symbol_types,
+                )
             )
-        )
 
 
 def _build_account_tabs(
@@ -890,6 +1046,7 @@ def build_snapshot(
     nav_types: Mapping[str, str] | None = None,
     existing_targets: Mapping[str, float] | None = None,
     existing_symbol_types: Mapping[str, str] | None = None,
+    existing_recommended_accounts: Mapping[str, str | Sequence[str]] | None = None,
     symbol_tab_ids: Mapping[str, int] | None = None,
 ) -> PortfolioSnapshot:
     """Convert raw Schwab account payloads into Accounts and Combined tables.
@@ -911,7 +1068,9 @@ def build_snapshot(
         existing_targets: Optional prior ``symbol -> target_pct`` decimals
             preserved from ``Combined``.
         existing_symbol_types: Optional prior ``symbol -> Type`` labels used
-            for unheld ``Recommended`` rows.
+            for unheld recommended rows.
+        existing_recommended_accounts: Optional prior ``symbol -> account(s)``
+            allocations for unheld recommended rows.
         symbol_tab_ids: Optional mapping of uppercase symbol to Google Sheet
             ``sheetId`` (gid) so symbols render as clickable links to their tabs.
 
@@ -981,10 +1140,17 @@ def build_snapshot(
         if label in cash_rows_by_account:
             combined_data.append(list(cash_rows_by_account[label]))
 
+    valid_account_labels = [str(row[0]) for row in account_data]
+    rec_accounts_lookup = {
+        k.upper(): v for k, v in (existing_recommended_accounts or {}).items()
+    }
     _append_recommended_rows(
         combined_data,
         target_lookup,
         held_symbols,
+        recommended_accounts=rec_accounts_lookup,
+        account_names=names,
+        valid_account_labels=valid_account_labels,
         fundamentals=fund_lookup,
         fetched_navs=fetched_nav_lookup,
         descriptions=desc_lookup,

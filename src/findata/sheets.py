@@ -677,6 +677,7 @@ class SheetsClient:
         symbol: str,
         target_pct: float,
         *,
+        account_label: str,
         sec_type: str = "",
         tab_id: int | None = None,
     ) -> list[str | int | float]:
@@ -689,9 +690,14 @@ class SheetsClient:
         sym_cell: str = (
             f'=HYPERLINK("#gid={tab_id}","{symbol}")' if tab_id is not None else symbol
         )
+        acct_name_cell = (
+            f'=IFERROR(INDEX(Accounts!$C$2:$C,MATCH(B{row_idx},Accounts!$A$2:$A,0)),"")'
+            if account_label
+            else RECOMMENDED_ACCOUNT_LABEL
+        )
         return [
-            RECOMMENDED_ACCOUNT_LABEL,
-            "",
+            acct_name_cell,
+            account_label,
             sym_cell,
             format_security_type(symbol, sec_type),
             0,
@@ -749,38 +755,129 @@ class SheetsClient:
             )
         return matched
 
+    def _load_account_directory(
+        self,
+        accounts_tab: str = "Accounts",
+    ) -> tuple[dict[str, str], list[str]]:
+        acct_rows = self.read_tab_values(accounts_tab)
+        if not acct_rows:
+            return {}, []
+        header = [c.strip() for c in acct_rows[0]]
+        if "Account" not in header:
+            return {}, []
+        acct_idx = header.index("Account")
+        name_idx = header.index("Name") if "Name" in header else -1
+        names: dict[str, str] = {}
+        labels: list[str] = []
+        for row in acct_rows[1:]:
+            label = row[acct_idx].strip() if acct_idx < len(row) else ""
+            if not label:
+                continue
+            if label not in labels:
+                labels.append(label)
+            if 0 <= name_idx < len(row) and row[name_idx].strip():
+                names[label] = row[name_idx].strip()
+        return names, sorted(labels)
+
+    def _scan_combined_rows(
+        self,
+        rows: Sequence[Sequence[str]],
+        acct_name_idx: int,
+        acct_num_idx: int,
+        sym_idx: int,
+        qty_idx: int,
+    ) -> tuple[set[str], dict[str, list[tuple[int, str, bool]]]]:
+        from findata.holdings import (
+            CASH_SYMBOL,
+            RECOMMENDED_ACCOUNT_LABEL,
+            _parse_sheet_number,
+        )
+
+        held_syms: set[str] = set()
+        existing_rec_rows: dict[str, list[tuple[int, str, bool]]] = {}
+        for i, row in enumerate(rows[1:], start=1):
+            acct_name = row[acct_name_idx].strip() if acct_name_idx < len(row) else ""
+            acct_num = row[acct_num_idx].strip() if 0 <= acct_num_idx < len(row) else ""
+            sym = row[sym_idx].strip().upper() if sym_idx < len(row) else ""
+            qty = _parse_sheet_number(row[qty_idx]) if 0 <= qty_idx < len(row) else None
+            if not sym or sym == CASH_SYMBOL:
+                continue
+            is_legacy = acct_name == RECOMMENDED_ACCOUNT_LABEL
+            if is_legacy or (qty is not None and qty == 0):
+                existing_rec_rows.setdefault(sym, []).append((i, acct_num, is_legacy))
+            else:
+                held_syms.add(sym)
+        return held_syms, existing_rec_rows
+
     def _classify_combined_recommendations(
         self,
         rows: Sequence[Sequence[str]],
-        acct_idx: int,
+        acct_name_idx: int,
+        acct_num_idx: int,
         sym_idx: int,
+        qty_idx: int,
         upper_targets: Mapping[str, float],
-    ) -> tuple[set[int], list[str]]:
-        from findata.holdings import CASH_SYMBOL, RECOMMENDED_ACCOUNT_LABEL
+        *,
+        requested_accounts: Mapping[str, list[str]],
+        account_names: Mapping[str, str],
+        valid_labels: Sequence[str],
+    ) -> tuple[set[int], list[tuple[str, str]]]:
+        from findata.holdings import normalize_recommended_accounts
 
-        held_syms: set[str] = set()
-        rec_indices_to_drop: set[int] = set()
-        existing_rec_syms: set[str] = set()
-        for i, row in enumerate(rows[1:], start=1):
-            acct = row[acct_idx].strip() if acct_idx < len(row) else ""
-            sym = row[sym_idx].strip().upper() if sym_idx < len(row) else ""
-            if acct == RECOMMENDED_ACCOUNT_LABEL:
-                if sym in upper_targets and upper_targets[sym] > 0:
-                    existing_rec_syms.add(sym)
-                else:
-                    rec_indices_to_drop.add(i)
-            elif sym and sym != CASH_SYMBOL:
-                held_syms.add(sym)
-
-        new_rec_syms = sorted(
+        held_syms, existing_rec_rows = self._scan_combined_rows(
+            rows, acct_name_idx, acct_num_idx, sym_idx, qty_idx
+        )
+        active_unheld = sorted(
             sym
             for sym, pct in upper_targets.items()
-            if pct > 0
-            and sym not in held_syms
-            and sym not in existing_rec_syms
-            and sym != "SGOV"
+            if pct > 0 and sym not in held_syms and sym != "SGOV"
         )
-        return rec_indices_to_drop, new_rec_syms
+        active_set = set(active_unheld)
+        rec_indices_to_drop = {
+            idx
+            for sym, row_infos in existing_rec_rows.items()
+            if sym not in active_set
+            for idx, _, _ in row_infos
+        }
+        new_rec_entries: list[tuple[str, str]] = []
+        for sym in active_unheld:
+            row_infos = existing_rec_rows.get(sym, [])
+            existing_labels = [
+                lbl for _, lbl, is_leg in row_infos if not is_leg and lbl
+            ]
+            has_legacy = any(is_leg or not lbl for _, lbl, is_leg in row_infos)
+            source_accts = requested_accounts.get(sym) or existing_labels or None
+            desired_labels = normalize_recommended_accounts(
+                sym,
+                source_accts,
+                account_names=account_names,
+                valid_labels=valid_labels,
+            )
+            if not has_legacy and existing_labels == desired_labels and row_infos:
+                continue
+            rec_indices_to_drop.update(idx for idx, _, _ in row_infos)
+            new_rec_entries.extend((sym, lbl) for lbl in (desired_labels or [""]))
+        return rec_indices_to_drop, new_rec_entries
+
+    def _resolve_account_directory(
+        self,
+        rows: Sequence[Sequence[str]],
+        acct_num_idx: int,
+        account_names: Mapping[str, str] | None,
+        valid_account_labels: Sequence[str] | None,
+    ) -> tuple[dict[str, str], list[str]]:
+        if account_names is not None and valid_account_labels is not None:
+            return dict(account_names), list(valid_account_labels)
+        resolved_names, resolved_labels = self._load_account_directory()
+        if not resolved_labels and acct_num_idx >= 0:
+            resolved_labels = sorted(
+                {
+                    row[acct_num_idx].strip()
+                    for row in rows[1:]
+                    if acct_num_idx < len(row) and row[acct_num_idx].strip()
+                }
+            )
+        return resolved_names, resolved_labels
 
     def update_target_percents(
         self,
@@ -789,13 +886,17 @@ class SheetsClient:
         combined_tab: str = "Combined",
         symbol_types: Mapping[str, str] | None = None,
         symbol_tab_ids: Mapping[str, int] | None = None,
+        recommended_accounts: Mapping[str, str | Sequence[str]] | None = None,
+        account_names: Mapping[str, str] | None = None,
+        valid_account_labels: Sequence[str] | None = None,
     ) -> int:
         """Update ``Target Percent`` cells and sync unheld recommended buys on Combined.
 
         Updates ``Target Percent`` for held positions, removes stale
-        ``Recommended`` rows whose target is now ``0%`` or absent, and appends
-        ``Recommended`` rows (``Quantity = 0``, live ``Price`` / ``Portfolio %``
-        / ``Buy / Sell`` formulas) for unheld symbols with ``Target % > 0``.
+        zero-quantity recommended rows whose target is now ``0%`` or absent, and
+        syncs unheld recommended rows (``Quantity = 0``, actual ``Account Name``
+        / ``Account Num``, live ``Price`` / ``Portfolio %`` / ``Buy / Sell``
+        formulas) for unheld symbols with ``Target % > 0``.
 
         Args:
             targets_by_symbol: Mapping of uppercase ticker to decimal target
@@ -804,6 +905,13 @@ class SheetsClient:
             symbol_types: Optional mapping of uppercase symbol to ``Type`` label.
             symbol_tab_ids: Optional mapping of uppercase symbol to detail tab
                 ``sheetId`` for clickable ``=HYPERLINK`` cells.
+            recommended_accounts: Optional mapping of uppercase symbol to
+                target account name/label (or sequence of them for dry-powder
+                symbols).
+            account_names: Optional ``Account Num -> Name`` mapping. Loaded from
+                the ``Accounts`` tab when omitted and needed.
+            valid_account_labels: Optional ordered list of valid ``Account Num``
+                labels.
 
         Returns:
             Number of rows updated or added with recommended target weights.
@@ -818,8 +926,14 @@ class SheetsClient:
         norm_hdr = [" ".join(c.split()) for c in rows[0]]
         if "Symbol" not in norm_hdr or "Target Percent" not in norm_hdr:
             return 0
-        acct_idx = norm_hdr.index("Account Name") if "Account Name" in norm_hdr else 0
+        acct_name_idx = (
+            norm_hdr.index("Account Name") if "Account Name" in norm_hdr else 0
+        )
+        acct_num_idx = (
+            norm_hdr.index("Account Num") if "Account Num" in norm_hdr else -1
+        )
         sym_idx = norm_hdr.index("Symbol")
+        qty_idx = norm_hdr.index("Quantity") if "Quantity" in norm_hdr else -1
         target_idx = norm_hdr.index("Target Percent")
 
         upper_targets = {
@@ -827,15 +941,30 @@ class SheetsClient:
             for k, v in targets_by_symbol.items()
             if k.upper() != CASH_SYMBOL
         }
-        rec_indices_to_drop, new_rec_syms = self._classify_combined_recommendations(
-            rows, acct_idx, sym_idx, upper_targets
+        req_accounts = {
+            sym.upper(): [val] if isinstance(val, str) else list(val)
+            for sym, val in (recommended_accounts or {}).items()
+        }
+        resolved_names, resolved_labels = self._resolve_account_directory(
+            rows, acct_num_idx, account_names, valid_account_labels
         )
-        if not rec_indices_to_drop and not new_rec_syms:
+        rec_indices_to_drop, new_rec_entries = self._classify_combined_recommendations(
+            rows,
+            acct_name_idx,
+            acct_num_idx,
+            sym_idx,
+            qty_idx,
+            upper_targets,
+            requested_accounts=req_accounts,
+            account_names=resolved_names,
+            valid_labels=resolved_labels,
+        )
+        if not rec_indices_to_drop and not new_rec_entries:
             return self._write_target_column_only(
                 combined_tab, rows, sym_idx, target_idx, upper_targets
             )
 
-        # Structural change: preserve held formulas cleanly while syncing Recommended.
+        # Structural change: preserve held formulas while syncing recommendations.
         types_upper = {k.upper(): v for k, v in (symbol_types or {}).items()}
         tab_ids_upper = {k.upper(): v for k, v in (symbol_tab_ids or {}).items()}
         formula_rows = self.read_tab_values(combined_tab, value_render_option="FORMULA")
@@ -856,13 +985,13 @@ class SheetsClient:
                 matched += 1
             out_rows.append(f_row)
 
-        for sym in new_rec_syms:
-            next_row_idx = len(out_rows) + 1
+        for sym, acct_label in new_rec_entries:
             out_rows.append(
                 self._build_recommended_row(
-                    next_row_idx,
+                    len(out_rows) + 1,
                     sym,
                     upper_targets[sym],
+                    account_label=acct_label,
                     sec_type=types_upper.get(sym, ""),
                     tab_id=tab_ids_upper.get(sym),
                 )

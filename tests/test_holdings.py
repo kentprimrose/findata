@@ -159,7 +159,7 @@ def test_build_snapshot_uses_account_names_cost_basis_and_formula() -> None:
         "=IF(AND(ISNUMBER(P2),ISNUMBER(O2),ISNUMBER(F2),F2>0),"
         "ROUND((((P2-O2)*SUM(Combined!$G$2:$G))/F2)"
         "*IF(SUMIF(Combined!$C$2:$C,C2,Combined!$G$2:$G)>0,"
-        'G2/SUMIF(Combined!$C$2:$C,C2,Combined!$G$2:$G),1),0),"")',
+        'G2/SUMIF(Combined!$C$2:$C,C2,Combined!$G$2:$G),1/MAX(1,COUNTIF(Combined!$C$2:$C,C2))),0),"")',
     ]
     # Cash row for ****8888 (cash + MMF = 135.75 > 0) appears in Combined & Account.
     assert snapshot.combined_rows[2][2] == "CASH"
@@ -177,7 +177,7 @@ def test_build_snapshot_uses_account_names_cost_basis_and_formula() -> None:
         "=IF(AND(ISNUMBER(P2),ISNUMBER(O2),ISNUMBER(F2),F2>0),"
         "ROUND((((P2-O2)*SUM(Combined!$G$2:$G))/F2)"
         "*IF(SUMIF(Combined!$C$2:$C,C2,Combined!$G$2:$G)>0,"
-        'G2/SUMIF(Combined!$C$2:$C,C2,Combined!$G$2:$G),1),0),"")'
+        'G2/SUMIF(Combined!$C$2:$C,C2,Combined!$G$2:$G),1/MAX(1,COUNTIF(Combined!$C$2:$C,C2))),0),"")'
     )
 
 
@@ -367,7 +367,7 @@ def test_build_summary_rows_uses_live_combined_formulas() -> None:
 
 
 def test_build_snapshot_includes_unheld_recommended_buys_in_combined() -> None:
-    """Unheld symbols with Target % > 0 appear as Recommended rows in Combined."""
+    """Unheld symbols with Target % > 0 use actual account names in Combined."""
     accounts = [
         {
             "securitiesAccount": {
@@ -381,24 +381,67 @@ def test_build_snapshot_includes_unheld_recommended_buys_in_combined() -> None:
                     }
                 ],
             }
-        }
+        },
+        {
+            "securitiesAccount": {
+                "accountNumber": "11112222",
+                "type": "MARGIN",
+                "positions": [],
+            }
+        },
     ]
     snapshot = build_snapshot(
         accounts,
-        account_names={"****8888": "Roth IRA Kent"},
-        existing_targets={"BXSL": 0.05, "TSLX": 0.04, "PDI": 0.0},
-        existing_symbol_types={"TSLX": "BDC"},
-        symbol_tab_ids={"BXSL": 111, "TSLX": 222},
+        account_names={"****8888": "Roth IRA Kent", "****2222": "Trad IRA"},
+        existing_targets={"BXSL": 0.05, "TSLX": 0.04, "JAAA": 0.10, "PDI": 0.0},
+        existing_symbol_types={"TSLX": "BDC", "JAAA": "ETF"},
+        existing_recommended_accounts={
+            # Non-dry-powder security constrained to single account.
+            "TSLX": ["Trad IRA", "Roth IRA Kent"],
+            # Dry powder allowed across multiple accounts.
+            "JAAA": ["Roth IRA Kent", "Trad IRA"],
+        },
+        symbol_tab_ids={"BXSL": 111, "TSLX": 222, "JAAA": 333},
     )
-    # BXSL (held) + TSLX (Recommended, Target 4%); PDI (0%) excluded.
-    assert len(snapshot.combined_rows) == 3
-    rec = snapshot.combined_rows[2]
-    assert rec[0] == "Recommended"
-    assert rec[1] == ""
-    assert rec[2] == '=HYPERLINK("#gid=222","TSLX")'
-    assert rec[3] == "BDC"
-    assert rec[4] == 0
-    assert rec[15] == 0.04
-    assert "ROUND((((P3-O3)*SUM(Combined!$G$2:$G))/F3)" in str(rec[16])
+    # BXSL (held) + JAAA (2 Dry Powder rows) + TSLX (1 row); PDI (0%) excluded.
+    assert len(snapshot.combined_rows) == 5
+    jaaa_rows = [r for r in snapshot.combined_rows[1:] if "JAAA" in str(r[2])]
+    assert [r[1] for r in jaaa_rows] == ["****8888", "****2222"]
+    assert all("INDEX(Accounts!$C$2:$C" in str(r[0]) for r in jaaa_rows)
+    assert all("COUNTIF(Combined!$C$2:$C" in str(r[16]) for r in jaaa_rows)
+    tslx = [r for r in snapshot.combined_rows[1:] if "TSLX" in str(r[2])]
+    assert len(tslx) == 1
+    assert tslx[0][0] == (
+        '=IFERROR(INDEX(Accounts!$C$2:$C,MATCH(B5,Accounts!$A$2:$A,0)),"")'
+    )
+    assert tslx[0][1] == "****2222"
+    assert tslx[0][2] == '=HYPERLINK("#gid=222","TSLX")'
+    assert tslx[0][3] == "BDC"
+    assert tslx[0][4] == 0
+    assert tslx[0][15] == 0.04
+    assert "ROUND((((P5-O5)*SUM(Combined!$G$2:$G))/F5)" in str(tslx[0][16])
     # Recommended rows stay out of individual account tabs.
     assert len(snapshot.account_tabs["Roth IRA Kent"]) == 2
+
+
+def test_extract_existing_recommended_accounts_enforces_dry_powder_rule() -> None:
+    """Zero-qty rows preserve actual accounts; non-dry-powder keeps only one."""
+    from findata.holdings import extract_existing_recommended_accounts
+
+    rows = [
+        ["Account Name", "Account Num", "Symbol", "Quantity", "Target Percent"],
+        ["Roth IRA Kent", "****8888", "BXSL", "100", "5%"],
+        ["Trad IRA", "****2222", "TSLX", "0", "4%"],
+        ["Roth IRA Kent", "****8888", "TSLX", "0", "4%"],
+        ["Roth IRA Kent", "****8888", "JAAA", "0", "10%"],
+        ["Trad IRA", "****2222", "JAAA", "0", "10%"],
+        ["Recommended", "", "OLD", "0", "2%"],
+        ["Roth IRA Kent", "****8888", "CASH", "0", ""],
+    ]
+    alloc = extract_existing_recommended_accounts(
+        rows, account_names={"****8888": "Roth IRA Kent", "****2222": "Trad IRA"}
+    )
+    assert alloc == {
+        "TSLX": ["****2222"],
+        "JAAA": ["****8888", "****2222"],
+    }

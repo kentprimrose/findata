@@ -12,6 +12,7 @@ from findata.advise import (
     _build_advise_parser,
     build_committee_prompt,
     build_report_filename,
+    extract_recommended_accounts_from_report,
     extract_symbol_types_from_report,
     extract_target_percents_from_report,
     format_agy_stream_event,
@@ -156,6 +157,17 @@ def test_extract_target_percents_from_report_parses_markdown_tables() -> None:
         "| **PDI** | No | CEF | 0% |\n"
     )
     assert extract_symbol_types_from_report(typed_md) == {"TSLX": "BDC", "PDI": "CEF"}
+    acct_md = (
+        "| Symbol | Account | Current % | Target % (0 dec) |\n"
+        "| --- | --- | --- | --- |\n"
+        "| `TSLX` | Roth IRA Kent, Trad IRA | 0.0% | 5% |\n"
+        "| `JAAA` | Roth IRA Kent, Trad IRA | 0.0% | 10% |\n"
+        "| `OLD` | Recommended | 0.0% | 0% |\n"
+    )
+    assert extract_recommended_accounts_from_report(acct_md) == {
+        "TSLX": ["Roth IRA Kent"],
+        "JAAA": ["Roth IRA Kent", "Trad IRA"],
+    }
 
 
 def test_build_report_filename_is_chronologically_sortable() -> None:

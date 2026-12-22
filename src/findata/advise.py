@@ -226,6 +226,76 @@ def _parse_table_types(table_lines: Sequence[str]) -> dict[str, str]:
     return parsed
 
 
+def _split_account_cell(raw: str) -> list[str]:
+    invalid = {"", "recommended", "tbd", "n/a", "na", "-", "—", "none"}
+    parts = [p.strip() for p in re.split(r"[,;/]", raw)]
+    return [p for p in parts if p and p.lower() not in invalid]
+
+
+def _parse_table_accounts(table_lines: Sequence[str]) -> dict[str, list[str]]:
+    if len(table_lines) < 3:
+        return {}
+    header = [
+        _clean_md_cell(c).lower() for c in table_lines[0].strip().strip("|").split("|")
+    ]
+    sym_idx = next((i for i, h in enumerate(header) if h in ("ticker", "symbol")), None)
+    acct_idx = next(
+        (i for i, h in enumerate(header) if h in ("account", "account name")),
+        None,
+    )
+    if sym_idx is None or acct_idx is None:
+        return {}
+    parsed: dict[str, list[str]] = {}
+    for line in table_lines[2:]:
+        cells = [_clean_md_cell(c) for c in line.strip().strip("|").split("|")]
+        if max(sym_idx, acct_idx) >= len(cells):
+            continue
+        sym = cells[sym_idx].upper()
+        if not _SYMBOL_TOKEN_RE.match(sym) or sym == "TOTAL":
+            continue
+        accounts = _split_account_cell(cells[acct_idx])
+        if not accounts:
+            continue
+        if sym in DRY_POWDER_SYMBOLS:
+            bucket = parsed.setdefault(sym, [])
+            for acct in accounts:
+                if acct not in bucket:
+                    bucket.append(acct)
+        else:
+            parsed[sym] = accounts[:1]
+    return parsed
+
+
+def extract_recommended_accounts_from_report(
+    markdown_text: str,
+) -> dict[str, list[str]]:
+    """Extract ``Symbol -> [Account Name]`` allocations from IC Markdown tables.
+
+    Later tables (such as ``[WRITE-BACK PROPOSALS]`` -> ``Combined``) take
+    precedence over earlier summary tables if both specify the same symbol.
+    Dry-powder securities (``DRY_POWDER_SYMBOLS``) may map to multiple accounts;
+    all other securities are constrained to a single account.
+
+    Args:
+        markdown_text: Rendered Investment Committee Markdown report.
+
+    Returns:
+        Mapping of uppercase ticker to list of actual account names.
+    """
+    accounts: dict[str, list[str]] = {}
+    current_table: list[str] = []
+    for line in markdown_text.splitlines():
+        if line.strip().startswith("|") and "|" in line.strip()[1:]:
+            current_table.append(line)
+        else:
+            if current_table:
+                accounts.update(_parse_table_accounts(current_table))
+                current_table = []
+    if current_table:
+        accounts.update(_parse_table_accounts(current_table))
+    return accounts
+
+
 def extract_symbol_types_from_report(markdown_text: str) -> dict[str, str]:
     """Extract ``Symbol -> Type`` labels from IC Markdown summary tables."""
     types: dict[str, str] = {}
@@ -391,9 +461,13 @@ def build_committee_prompt(
         "— do not inline account totals as a comma-separated bullet)\n"
         "   - **Portfolio & Candidate Action Summary Table** covering EVERY "
         "current holding (including `SGOV` / dry-powder ETFs) and EVERY "
-        "recommended unheld security, with columns `Ticker | Held | Type | "
-        "Score | Verdict | Portfolio % | Target % | Buy / Sell (Shs) | Key "
-        "Action / Limit Entry / Stop`. `Target %` MUST be rounded to 0 decimal "
+        "recommended unheld security, with columns `Ticker | Account | Held | "
+        "Type | Score | Verdict | Portfolio % | Target % | Buy / Sell (Shs) | Key "
+        "Action / Limit Entry / Stop`. Every `Account` entry MUST be an exact "
+        "actual account name from the packet (never `Recommended` or blank). "
+        "Dry Powder (`SGOV`, `JAAA`, `USFR`, `TFLO`, `BIL`, `SHV`, `VBIL`, "
+        "`BOXX`) may be held in multiple accounts; all other securities MUST be "
+        "held in a single account. `Target %` MUST be rounded to 0 decimal "
         "places (integer %, e.g. `5%`, `0%`, `25%`) representing steady-state "
         "target weight (respecting single-security caps in `portfolio-tracker.md` "
         "— do NOT ratchet an existing holding's `Target %` upward merely "
@@ -412,8 +486,9 @@ def build_committee_prompt(
         "`[CROSS-NEWSLETTER ALIGNMENT]`, `[TACTICAL EXECUTION & INVALIDATION]`, "
         "`[PORTFOLIO FIT & SWAP CHECK]`, `[RISK FLAGS & VERIFICATION GAPS]`)\n"
         "   - **`[WRITE-BACK PROPOSALS]`** (`BDC Overrides` with dated Notes, "
-        "`Combined` table with `Symbol | Current % | Target % (0 dec) | "
-        "Buy / Sell (Shs) | Rationale`, and `Universe` `Review = Yes` promotions)\n"
+        "`Combined` table with `Symbol | Account | Current % | Target % (0 dec) "
+        "| Buy / Sell (Shs) | Rationale`, and `Universe` `Review = Yes` "
+        "promotions)\n"
         "3. Do not include tool-call narration or meta commentary—return only the "
         "final Markdown report."
     )
@@ -903,6 +978,7 @@ def run_advise(args: argparse.Namespace) -> int:
         recommended_targets = extract_target_percents_from_report(advice_md)
         if recommended_targets:
             symbol_types = extract_symbol_types_from_report(advice_md)
+            recommended_accounts = extract_recommended_accounts_from_report(advice_md)
             log(
                 f"Writing {len(recommended_targets)} recommended Target % value(s) "
                 "to Portfolio Tracker Combined tab..."
@@ -924,6 +1000,7 @@ def run_advise(args: argparse.Namespace) -> int:
                 recommended_targets,
                 symbol_types=symbol_types,
                 symbol_tab_ids=tab_ids,
+                recommended_accounts=recommended_accounts,
             )
             log(
                 f"Updated {updated_targets} Target Percent row(s) in Combined "

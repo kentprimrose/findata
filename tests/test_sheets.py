@@ -393,9 +393,15 @@ def test_update_target_percents_appends_unheld_recommended_buys_and_prunes_stale
             "=Q3",
         ],
     ]
+    acct_rows = [
+        ["Account", "Account Type", "Name", "Cash Balance"],
+        ["****1820", "MARGIN", "Roth IRA Kent", "0"],
+        ["****9999", "MARGIN", "Trad IRA", "0"],
+    ]
     session = _FakeSession(
         get_responses=[
             _FakeResponse(200, {"values": disp_rows}),
+            _FakeResponse(200, {"values": acct_rows}),
             _FakeResponse(200, {"values": formula_rows}),
             _FakeResponse(
                 200,
@@ -406,24 +412,37 @@ def test_update_target_percents_appends_unheld_recommended_buys_and_prunes_stale
             _FakeResponse(200, {"clearedRange": "Combined"}),
             _FakeResponse(200, {}),
         ],
-        put_responses=[_FakeResponse(200, {"updatedCells": 51})],
+        put_responses=[_FakeResponse(200, {"updatedCells": 68})],
     )
     client = SheetsClient("sheet-id", "token", session=cast(requests.Session, session))
     updated = client.update_target_percents(
-        {"BXSL": 0.06, "TSLX": 0.05, "OLD": 0.0},
-        symbol_types={"TSLX": "BDC"},
-        symbol_tab_ids={"TSLX": 777},
+        {"BXSL": 0.06, "TSLX": 0.05, "JAAA": 0.10, "OLD": 0.0},
+        symbol_types={"TSLX": "BDC", "JAAA": "ETF"},
+        symbol_tab_ids={"TSLX": 777, "JAAA": 888},
+        recommended_accounts={
+            "TSLX": ["Trad IRA", "Roth IRA Kent"],
+            "JAAA": ["Roth IRA Kent", "Trad IRA"],
+        },
     )
-    assert updated == 2
-    # Header + held BXSL (formula kept, target=0.06) + Recommended TSLX (OLD dropped).
+    assert updated == 4
+    # Header + held BXSL + 2 JAAA Dry Powder rows + 1 TSLX row (OLD dropped).
     put_call = [c for c in session.calls if c[0] == "PUT"][0]
     written = put_call[2]["json"]["values"]
-    assert len(written) == 3
+    assert len(written) == 5
     assert written[1][2] == '=HYPERLINK("#gid=1","BXSL")'
     assert written[1][15] == 0.06
-    assert written[2][0] == "Recommended"
-    assert written[2][2] == '=HYPERLINK("#gid=777","TSLX")'
-    assert written[2][3] == "BDC"
-    assert written[2][4] == 0
-    assert written[2][15] == 0.05
-    assert "ROUND((((P3-O3)*SUM(Combined!$G$2:$G))/F3)" in str(written[2][16])
+    assert "INDEX(Accounts!$C$2:$C" in str(written[2][0])
+    assert written[2][1] == "****1820"
+    assert written[2][2] == '=HYPERLINK("#gid=888","JAAA")'
+    assert written[2][15] == 0.10
+    assert "INDEX(Accounts!$C$2:$C" in str(written[3][0])
+    assert written[3][1] == "****9999"
+    assert written[3][2] == '=HYPERLINK("#gid=888","JAAA")'
+    assert written[3][15] == 0.10
+    assert "INDEX(Accounts!$C$2:$C" in str(written[4][0])
+    assert written[4][1] == "****9999"
+    assert written[4][2] == '=HYPERLINK("#gid=777","TSLX")'
+    assert written[4][3] == "BDC"
+    assert written[4][4] == 0
+    assert written[4][15] == 0.05
+    assert "ROUND((((P5-O5)*SUM(Combined!$G$2:$G))/F5)" in str(written[4][16])

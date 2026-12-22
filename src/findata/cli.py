@@ -52,6 +52,7 @@ from findata.holdings import (
     extract_account_names,
     extract_existing_navs,
     extract_existing_positions,
+    extract_existing_recommended_accounts,
     extract_existing_symbol_types,
     extract_existing_target_percents,
     format_security_type,
@@ -662,6 +663,9 @@ def run(args: argparse.Namespace) -> int:
     existing_navs = extract_existing_navs(existing_combined_rows)
     existing_targets = extract_existing_target_percents(existing_combined_rows)
     existing_symbol_types = extract_existing_symbol_types(existing_combined_rows)
+    existing_recommended_accounts = extract_existing_recommended_accounts(
+        existing_combined_rows, account_names=account_names
+    )
     symbols = {
         str((pos.get("instrument") or {}).get("symbol") or "").strip().upper()
         for entry in accounts
@@ -725,6 +729,7 @@ def run(args: argparse.Namespace) -> int:
         nav_types=nav_types,
         existing_targets=existing_targets,
         existing_symbol_types=existing_symbol_types,
+        existing_recommended_accounts=existing_recommended_accounts,
         symbol_tab_ids=symbol_tab_ids,
     )
 
