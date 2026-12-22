@@ -58,6 +58,7 @@ from findata.schwab import (
     fetch_trade_history,
     load_schwab_config,
 )
+from findata.sec_ai import fetch_ai_bdc_metrics
 from findata.sec_bdc import (
     DEFAULT_SEC_CACHE_DB,
     derive_bdc_tier_and_target,
@@ -137,6 +138,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--skip-history",
         action="store_true",
         help="Skip Schwab transaction history fetch (Cost Basis left blank).",
+    )
+    parser.add_argument(
+        "--skip-ai",
+        action="store_true",
+        help="Skip cached agy AI extraction of BDC 10-Q and 8-K filings.",
     )
     parser.add_argument(
         "--dry-run",
@@ -286,18 +292,52 @@ def _build_types_by_symbol(
     return types
 
 
+def _merge_ai_bdc_metrics(
+    combined: dict[str, dict[str, tuple[CellValue, str]]],
+    ai_metrics: Mapping[str, Mapping[str, tuple[CellValue, str]]],
+    bdc_divs: Mapping[str, float | None],
+    fundamentals: dict[str, dict[str, Any]],
+) -> None:
+    """Fill missing BDC metrics from AI extraction without overwriting XBRL."""
+    for sym, mdict in ai_metrics.items():
+        target = combined.setdefault(sym, {})
+        for metric_name, val_src in mdict.items():
+            if metric_name == "Dividend Date":
+                fund = fundamentals.setdefault(sym, {})
+                if not fund.get("nextDivPayDate") and not fund.get("divPayDate"):
+                    fund["divPayDate"] = f"{val_src[0]}T00:00:00Z"
+                continue
+            if metric_name not in target:
+                target[metric_name] = val_src
+
+        # Recompute Ex-PIK Cash NII Coverage if AI supplied PIK % and XBRL omitted it.
+        if (
+            "Ex-PIK Cash NII Coverage" not in target
+            and "PIK % of Total Investment Income" in target
+            and "Normalized Core NII Coverage" in target
+        ):
+            pik_pct = _float_metric(target, "PIK % of Total Investment Income")
+            cov = _float_metric(target, "Normalized Core NII Coverage")
+            if pik_pct is not None and cov is not None and bdc_divs.get(sym):
+                # Conservative cash coverage approximation: NII coverage * (1 - PIK%)
+                ex_pik_cov = round(cov * max(0.0, 1.0 - pik_pct), 4)
+                src = target["PIK % of Total Investment Income"][1]
+                target["Ex-PIK Cash NII Coverage"] = (ex_pik_cov, f"Derived ({src})")
+
+
 def _collect_symbol_metrics(
     *,
     symbols: set[str],
     types_by_sym: Mapping[str, str],
     prices: Mapping[str, float],
-    fundamentals: Mapping[str, Mapping[str, Any]],
+    fundamentals: dict[str, dict[str, Any]],
     fetched_navs: Mapping[str, float],
     macro_metrics: Mapping[str, tuple[CellValue, str]],
     terms: Mapping[str, SecurityTerm],
     history_db_path: Path,
     sec_cache_path: Path,
     sec_user_agent: str,
+    skip_ai: bool,
     verbose: bool,
     log: Callable[[str], None],
 ) -> dict[str, dict[str, tuple[CellValue, str]]]:
@@ -372,6 +412,17 @@ def _collect_symbol_metrics(
         )
         for sym, mdict in sec_metrics.items():
             combined.setdefault(sym, {}).update(mdict)
+
+    # 3b. Cached agy AI extraction for unstructured BDC 10-Q + 8-K disclosures
+    if bdc_divs and not skip_ai:
+        log(f"Running cached agy AI extraction for {len(bdc_divs)} BDCs...")
+        ai_metrics = fetch_ai_bdc_metrics(
+            list(bdc_divs),
+            cache_path=sec_cache_path,
+            sec_user_agent=sec_user_agent,
+            on_progress=log if verbose else None,
+        )
+        _merge_ai_bdc_metrics(combined, ai_metrics, bdc_divs, fundamentals)
 
     # 4. Sponsor-agnostic SEC CEF metrics (NPORT-P, N-CEN, N-CSR/N-CSRS)
     cef_symbols = [sym for sym, stype in types_by_sym.items() if stype == "CEF"]
@@ -609,6 +660,7 @@ def run(args: argparse.Namespace) -> int:
         history_db_path=Path(args.history_db),
         sec_cache_path=Path(args.sec_cache),
         sec_user_agent=sec_user_agent,
+        skip_ai=args.skip_ai,
         verbose=args.verbose,
         log=log,
     )
