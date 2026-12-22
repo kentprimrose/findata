@@ -621,6 +621,50 @@ def compute_history_metrics(
     return results
 
 
+def infer_dividend_fallback(
+    dividends: Sequence[tuple[str, float]],
+    *,
+    as_of_date: str | None = None,
+) -> dict[str, Any]:
+    """Infer ``divFreq``, ``divAmount``, and ``divExDate`` from SQLite history.
+
+    Used when Schwab's quote endpoint omits dividend frequency/dates (e.g. BCSF).
+
+    Args:
+        dividends: Chronologically sorted ``(ex_date, amount)`` pairs.
+        as_of_date: Optional ``YYYY-MM-DD`` reference date (defaults to UTC today).
+
+    Returns:
+        Dictionary of inferred Schwab-compatible fundamental keys, or empty dict.
+    """
+    if not dividends:
+        return {}
+    ref_dt = (
+        datetime.strptime(as_of_date, "%Y-%m-%d").replace(tzinfo=UTC)
+        if as_of_date
+        else datetime.now(UTC)
+    )
+    cutoff = (ref_dt - timedelta(days=380)).strftime("%Y-%m-%d")
+    recent = [(d, amt) for d, amt in dividends if d >= cutoff and amt > 0]
+    if not recent:
+        return {}
+    count = len(recent)
+    if count >= 10:
+        freq = 12
+    elif count >= 3:
+        freq = 4
+    elif count == 2:
+        freq = 2
+    else:
+        freq = 1
+    latest_date, latest_amt = recent[-1]
+    return {
+        "divFreq": freq,
+        "divAmount": round(latest_amt * freq, 4),
+        "divExDate": f"{latest_date}T00:00:00Z",
+    }
+
+
 def _backfill_sec_navs(
     store: HistoryStore,
     symbols: Sequence[str],

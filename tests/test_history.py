@@ -10,6 +10,7 @@ from findata.history import (
     compute_nav_total_return,
     compute_peer_spreads,
     extract_sec_nav_history,
+    infer_dividend_fallback,
     to_yahoo_symbol,
 )
 
@@ -90,3 +91,17 @@ def test_compute_nav_total_return_and_peer_spreads() -> None:
     )
     assert dssp == {"BBDC": 0.0, "BXSL": 0.15, "OTF": -0.15}
     assert yssp == {"BBDC": 0.0, "BXSL": -0.02, "OTF": 0.04}
+
+
+def test_infer_dividend_fallback_quarterly() -> None:
+    """Infers quarterly dividend frequency, annualized amount, and ex-date."""
+    divs = [
+        ("2026-03-31", 0.42),
+        ("2026-06-30", 0.42),
+        ("2026-09-30", 0.42),
+        ("2026-12-15", 0.42),
+    ]
+    inferred = infer_dividend_fallback(divs, as_of_date="2026-12-21")
+    assert inferred["divFreq"] == 4
+    assert inferred["divAmount"] == 1.68
+    assert inferred["divExDate"] == "2026-12-15T00:00:00Z"

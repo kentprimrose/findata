@@ -151,7 +151,8 @@ def test_extract_bdc_filing_text_metrics_ignores_yield_sentences() -> None:
         "<p>Our non-accruals as of September 30, 2026 comprised 0.7% of the total "
         "fair value of our portfolio and 1.4% at amortized cost. "
         "Approximately 88.5% of our portfolio was invested in first-lien senior "
-        "secured debt across 125 portfolio companies.</p>"
+        "secured debt across 125 portfolio companies. We have generated "
+        "undistributed taxable earnings spillover of $0.35 per share.</p>"
         "<p>Weighted average yield on non-accrual status at cost was 9.40%.</p>"
     )
     out = extract_bdc_filing_text_metrics(html)
@@ -159,6 +160,7 @@ def test_extract_bdc_filing_text_metrics_ignores_yield_sentences() -> None:
     assert out["Non-Accruals (% Cost)"] == 0.014
     assert out["First-Lien %"] == 0.885
     assert out["Average Position Size %"] == 0.008
+    assert out["UTI / Spillover per Share"] == 0.35
 
 
 def test_derive_bdc_tier_and_target() -> None:

@@ -29,6 +29,7 @@ from findata.history import (
     DEFAULT_HISTORY_DB,
     HistoryStore,
     compute_history_metrics,
+    infer_dividend_fallback,
 )
 from findata.holding_tabs import (
     ECONOMIC_TAB_NAME,
@@ -62,6 +63,7 @@ from findata.sec_bdc import (
     derive_bdc_tier_and_target,
     fetch_sec_credit_metrics,
 )
+from findata.sec_cef import fetch_sec_cef_metrics
 from findata.sheets import SheetsClient, SheetsError
 from findata.technicals import (
     compute_rsi_14,
@@ -371,7 +373,29 @@ def _collect_symbol_metrics(
         for sym, mdict in sec_metrics.items():
             combined.setdefault(sym, {}).update(mdict)
 
-    # 4. Derive preliminary BDC Tier (1–4) & ST Target Price
+    # 4. Sponsor-agnostic SEC CEF metrics (NPORT-P, N-CEN, N-CSR/N-CSRS)
+    cef_symbols = [sym for sym, stype in types_by_sym.items() if stype == "CEF"]
+    if cef_symbols:
+        current_discounts = {
+            sym: (prices[sym] - fetched_navs[sym]) / fetched_navs[sym]
+            for sym in cef_symbols
+            if sym in prices and sym in fetched_navs and fetched_navs[sym] > 0
+        }
+        log(
+            f"Fetching SEC NPORT-P/N-CEN/N-CSR metrics for {len(cef_symbols)} CEF(s)..."
+        )
+        cef_metrics = fetch_sec_cef_metrics(
+            cef_symbols,
+            current_yields=current_yields,
+            current_discounts=current_discounts,
+            cache_path=sec_cache_path,
+            sec_user_agent=sec_user_agent,
+            on_progress=log if verbose else None,
+        )
+        for sym, mdict in cef_metrics.items():
+            combined.setdefault(sym, {}).update(mdict)
+
+    # 5. Derive preliminary BDC Tier (1–4) & ST Target Price
     single_b = _float_metric(macro_metrics, "ICE BofA Single-B Effective Yield")
     for sym in bdc_divs:
         sm = combined.setdefault(sym, {})
@@ -430,6 +454,28 @@ def _fetch_incremental_cost_basis(
     return basis, trade_count, recalc_positions
 
 
+def _fill_missing_dividends_from_history(
+    fundamentals: dict[str, dict[str, Any]],
+    symbols: set[str],
+    history_db_path: Path,
+    log: Callable[[str], None],
+) -> None:
+    with HistoryStore(history_db_path) as store:
+        for sym in sorted(symbols):
+            fund = fundamentals.setdefault(sym, {})
+            if fund.get("divFreq"):
+                continue
+            inferred = infer_dividend_fallback(store.get_dividends(sym))
+            for k, v in inferred.items():
+                if not fund.get(k):
+                    fund[k] = v
+            if inferred:
+                log(
+                    f"  Filled missing Schwab dividend schedule for {sym} "
+                    "from SQLite history."
+                )
+
+
 def run(args: argparse.Namespace) -> int:
     """Execute the holdings load workflow.
 
@@ -476,6 +522,9 @@ def run(args: argparse.Namespace) -> int:
     }
     log(f"Fetching Schwab quotes & fundamentals for {len(symbols)} symbols...")
     fundamentals, descriptions, prices = fetch_quote_snapshot(config, symbols)
+    _fill_missing_dividends_from_history(
+        fundamentals, symbols, Path(args.history_db), log
+    )
     sec_user_agent = os.environ.get("FINDATA_SEC_USER_AGENT", DEFAULT_SEC_USER_AGENT)
     log("Fetching NAVs for CEFs (Yahoo X<SYM>X) and BDCs (SEC EDGAR)...")
     fetched_navs, nav_types = fetch_navs_with_sources(

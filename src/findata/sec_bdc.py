@@ -8,6 +8,7 @@ import re
 import sqlite3
 from collections.abc import Callable, Mapping
 from datetime import date
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ DEFAULT_SEC_CACHE_DB = "~/.local/state/findata/sec_cache.sqlite3"
 SEC_COMPANY_FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
 SEC_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
 SEC_ARCHIVE_URL = "https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc}/{doc}"
+BDC_PARSE_CACHE_VERSION = "v2"
 
 _CACHE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sec_filing_cache (
@@ -55,18 +57,75 @@ _FIRST_LIEN_PCT_RE = re.compile(
     re.IGNORECASE,
 )
 _FIRST_LIEN_ALT_RE = re.compile(
-    rf"first[\s-]lien{_SENT}{{0,100}}?(?:represented|comprised|accounted for|was|were)"
-    rf"{_SENT}{{0,50}}?(\d{{2}}(?:\.\d+)?)\s*%",
+    rf"first[\s-]lien{_SENT}{{0,100}}?"
+    r"(?:represented|comprised|accounted for|was|were|\()"
+    rf"{_SENT}{{0,30}}?(\d{{2}}(?:\.\d+)?)\s*%",
     re.IGNORECASE,
 )
 _PORTFOLIO_COS_RE = re.compile(
-    r"(\d{2,3})\s+portfolio\s+companies",
+    r"(\d{2,3})\s+(?:portfolio\s+companies|issuers)",
     re.IGNORECASE,
+)
+_SPILLOVER_RE = re.compile(
+    r"(?:spillover|undistributed\s+taxable\s+(?:income|earnings))"
+    rf"{_SENT}{{0,80}}?\$\s*(\d+(?:\.\d+)?)\s*per\s+share",
+    re.IGNORECASE,
+)
+_PCT_TOKEN_RE = re.compile(r"(\d{1,3}(?:\.\d+)?)\s*%")
+
+_DEBT_TAGS: tuple[str, ...] = (
+    "LongTermDebt",
+    "DebtInstrumentCarryingAmount",
+    "LinesOfCreditCurrent",
+    "LineOfCredit",
+    "SeniorLongTermNotes",
+    "SecuredDebt",
+    "NotesPayable",
+    "LongTermDebtFairValue",
+    "SecuritiesSoldUnderAgreementsToRepurchase",
 )
 
 
+class _HtmlTableParser(HTMLParser):
+    """Lightweight stdlib HTML table extractor."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tables: list[list[list[str]]] = []
+        self._cur_table: list[list[str]] | None = None
+        self._cur_row: list[str] | None = None
+        self._cur_cell: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        del attrs
+        if tag == "table":
+            self._cur_table = []
+        elif tag == "tr" and self._cur_table is not None:
+            self._cur_row = []
+        elif tag in ("td", "th") and self._cur_row is not None:
+            self._cur_cell = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("td", "th") and self._cur_cell is not None:
+            if self._cur_row is not None:
+                self._cur_row.append(" ".join("".join(self._cur_cell).split()))
+            self._cur_cell = None
+        elif tag == "tr" and self._cur_row is not None:
+            if self._cur_table is not None and any(self._cur_row):
+                self._cur_table.append(self._cur_row)
+            self._cur_row = None
+        elif tag == "table" and self._cur_table is not None:
+            if self._cur_table:
+                self.tables.append(self._cur_table)
+            self._cur_table = None
+
+    def handle_data(self, data: str) -> None:
+        if self._cur_cell is not None:
+            self._cur_cell.append(data)
+
+
 class SecFilingCache:
-    """SQLite cache storing parsed 10-Q/10-K metrics per ``(cik, accession)``."""
+    """SQLite cache storing parsed filing metrics per ``(cik, accession)``."""
 
     def __init__(self, path: Path) -> None:
         """Open or initialize the SEC filing parse cache."""
@@ -129,7 +188,12 @@ def _duration_days(item: Mapping[str, Any]) -> int | None:
         return None
 
 
-def _is_valid_xbrl_item(item: Mapping[str, Any], quarterly_only: bool) -> bool:
+def _is_valid_xbrl_item(
+    item: Mapping[str, Any],
+    *,
+    min_days: int | None,
+    max_days: int | None,
+) -> bool:
     if item.get("form") not in ("10-Q", "10-K"):
         return False
     val = item.get("val")
@@ -137,9 +201,9 @@ def _is_valid_xbrl_item(item: Mapping[str, Any], quarterly_only: bool) -> bool:
         return False
     if not item.get("end"):
         return False
-    if quarterly_only:
+    if min_days is not None and max_days is not None:
         days = _duration_days(item)
-        return days is not None and 70 <= days <= 110
+        return days is not None and min_days <= days <= max_days
     return True
 
 
@@ -149,14 +213,18 @@ def _latest_xbrl_fact(
     unit_key: str,
     *,
     quarterly_only: bool = False,
+    min_days: int | None = None,
+    max_days: int | None = None,
 ) -> tuple[float, str] | None:
+    if quarterly_only:
+        min_days, max_days = 70, 110
     best: tuple[str, str, float] | None = None
     for tag in tags:
         entry = us_gaap.get(tag)
         if not isinstance(entry, dict):
             continue
         for item in (entry.get("units") or {}).get(unit_key) or []:
-            if not _is_valid_xbrl_item(item, quarterly_only):
+            if not _is_valid_xbrl_item(item, min_days=min_days, max_days=max_days):
                 continue
             cand = (str(item["end"]), str(item.get("filed") or ""), float(item["val"]))
             if best is None or (cand[0], cand[1]) > (best[0], best[1]):
@@ -164,15 +232,18 @@ def _latest_xbrl_fact(
     return (best[2], best[0]) if best is not None else None
 
 
-def _extract_pik(
+def _extract_pik_for_window(
     us_gaap: Mapping[str, Any],
     period_end: str,
+    min_days: int,
+    max_days: int,
 ) -> float | None:
     combined = _latest_xbrl_fact(
         us_gaap,
         ("InterestAndDividendIncomeOperatingPaidInKind",),
         "USD",
-        quarterly_only=True,
+        min_days=min_days,
+        max_days=max_days,
     )
     if combined is not None and combined[1] == period_end:
         return combined[0]
@@ -182,13 +253,53 @@ def _extract_pik(
     for tag in (
         "InterestIncomeOperatingPaidInKind",
         "DividendIncomeOperatingPaidInKind",
-        "PaidInKindInterest",
     ):
-        fact = _latest_xbrl_fact(us_gaap, (tag,), "USD", quarterly_only=True)
+        fact = _latest_xbrl_fact(
+            us_gaap, (tag,), "USD", min_days=min_days, max_days=max_days
+        )
         if fact is not None and fact[1] == period_end:
             total += fact[0]
             found = True
-    return total if found else None
+    if found:
+        return total
+
+    fallback = _latest_xbrl_fact(
+        us_gaap, ("PaidInKindInterest",), "USD", min_days=min_days, max_days=max_days
+    )
+    if fallback is not None and fallback[1] == period_end:
+        return fallback[0]
+    return None
+
+
+def _extract_fee_waivers(us_gaap: Mapping[str, Any]) -> tuple[str, str] | None:
+    mgmt_waived = _latest_xbrl_fact(
+        us_gaap, ("InvestmentCompanyManagementFeeWaived",), "USD", quarterly_only=True
+    )
+    inc_waived = _latest_xbrl_fact(
+        us_gaap, ("InvestmentCompanyIncentiveFeeWaived",), "USD", quarterly_only=True
+    )
+    if mgmt_waived is not None or inc_waived is not None:
+        total_waived = (mgmt_waived[0] if mgmt_waived else 0.0) + (
+            inc_waived[0] if inc_waived else 0.0
+        )
+        end_dt = (mgmt_waived or inc_waived or (0.0, ""))[1]
+        label = "$0 (None)" if total_waived == 0 else f"${total_waived:,.0f}"
+        return label, f"SEC XBRL ({end_dt})"
+
+    gross_exp = _latest_xbrl_fact(
+        us_gaap, ("InvestmentIncomeInvestmentExpense",), "USD", quarterly_only=True
+    )
+    net_exp = _latest_xbrl_fact(
+        us_gaap,
+        ("InvestmentCompanyExpenseAfterReductionOfFeeWaiverAndReimbursement",),
+        "USD",
+        quarterly_only=True,
+    )
+    if gross_exp and net_exp and gross_exp[1] == net_exp[1]:
+        diff = max(gross_exp[0] - net_exp[0], 0.0)
+        label = "$0 (None)" if diff < 1.0 else f"${diff:,.0f}"
+        return label, f"SEC XBRL ({gross_exp[1]})"
+    return None
 
 
 def extract_issuer_asset_coverage(facts: Mapping[str, Any]) -> tuple[float, str] | None:
@@ -212,15 +323,66 @@ def extract_issuer_asset_coverage(facts: Mapping[str, Any]) -> tuple[float, str]
 
     assets = _latest_xbrl_fact(us_gaap, ("Assets",), "USD")
     liab = _latest_xbrl_fact(us_gaap, ("Liabilities",), "USD")
-    debt = _latest_xbrl_fact(
-        us_gaap, ("DebtInstrumentCarryingAmount", "LongTermDebt"), "USD"
-    )
+    debt = _latest_xbrl_fact(us_gaap, _DEBT_TAGS, "USD")
     if assets and liab and debt and debt[0] > 0:
         other_liab = max(liab[0] - debt[0], 0.0)
         ratio = (assets[0] - other_liab) / debt[0]
         if ratio > 0:
             return round(ratio, 2), assets[1]
     return None
+
+
+def _populate_pik_metrics(
+    us_gaap: Mapping[str, Any],
+    nii_val: float,
+    nii_end: str,
+    shares_val: float,
+    gross_inc: tuple[float, str] | None,
+    regular_div_per_share: float | None,
+    metrics: dict[str, tuple[CellValue, str]],
+) -> None:
+    # Prefer quarterly PIK; fall back to matching YTD window if BDC reports YTD-only.
+    q_pik = _extract_pik_for_window(us_gaap, nii_end, 70, 110)
+    if q_pik is not None:
+        if gross_inc and gross_inc[0] > 0:
+            metrics["PIK % of Total Investment Income"] = (
+                round(q_pik / gross_inc[0], 4),
+                f"SEC XBRL ({nii_end})",
+            )
+        if regular_div_per_share and regular_div_per_share > 0:
+            ex_pik_ps = (nii_val - q_pik) / shares_val
+            metrics["Ex-PIK Cash NII Coverage"] = (
+                round(ex_pik_ps / regular_div_per_share, 4),
+                f"SEC XBRL ({nii_end})",
+            )
+        return
+
+    ytd_pik = _extract_pik_for_window(us_gaap, nii_end, 170, 375)
+    ytd_gross = _latest_xbrl_fact(
+        us_gaap,
+        ("GrossInvestmentIncomeOperating", "InvestmentIncomeOperating"),
+        "USD",
+        min_days=170,
+        max_days=375,
+    )
+    if (
+        ytd_pik is not None
+        and ytd_gross
+        and ytd_gross[0] > 0
+        and ytd_gross[1] == nii_end
+    ):
+        pik_pct = round(ytd_pik / ytd_gross[0], 4)
+        metrics["PIK % of Total Investment Income"] = (
+            pik_pct,
+            f"SEC XBRL YTD ({nii_end})",
+        )
+        if regular_div_per_share and regular_div_per_share > 0 and gross_inc:
+            est_q_pik = gross_inc[0] * pik_pct
+            ex_pik_ps = (nii_val - est_q_pik) / shares_val
+            metrics["Ex-PIK Cash NII Coverage"] = (
+                round(ex_pik_ps / regular_div_per_share, 4),
+                f"SEC XBRL YTD PIK ({nii_end})",
+            )
 
 
 def extract_bdc_xbrl_metrics(
@@ -276,38 +438,22 @@ def extract_bdc_xbrl_metrics(
                 round(nii_ps / regular_div_per_share, 4),
                 src,
             )
-
-        pik = _extract_pik(us_gaap, nii[1])
-        if pik is not None and gross_inc and gross_inc[0] > 0:
-            metrics["PIK % of Total Investment Income"] = (
-                round(pik / gross_inc[0], 4),
-                f"SEC XBRL ({nii[1]})",
-            )
-        if pik is not None and regular_div_per_share and regular_div_per_share > 0:
-            ex_pik_ps = (nii[0] - pik) / shares[0]
-            metrics["Ex-PIK Cash NII Coverage"] = (
-                round(ex_pik_ps / regular_div_per_share, 4),
-                f"SEC XBRL ({nii[1]})",
-            )
-
-    mgmt_waived = _latest_xbrl_fact(
-        us_gaap, ("InvestmentCompanyManagementFeeWaived",), "USD", quarterly_only=True
-    )
-    inc_waived = _latest_xbrl_fact(
-        us_gaap, ("InvestmentCompanyIncentiveFeeWaived",), "USD", quarterly_only=True
-    )
-    if mgmt_waived is not None or inc_waived is not None:
-        total_waived = (mgmt_waived[0] if mgmt_waived else 0.0) + (
-            inc_waived[0] if inc_waived else 0.0
+        _populate_pik_metrics(
+            us_gaap,
+            nii[0],
+            nii[1],
+            shares[0],
+            gross_inc,
+            regular_div_per_share,
+            metrics,
         )
-        end_dt = (mgmt_waived or inc_waived or (0.0, ""))[1]
-        label = "$0 (None)" if total_waived == 0 else f"${total_waived:,.0f}"
-        metrics["Fee Waivers / Hurdle Offset"] = (label, f"SEC XBRL ({end_dt})")
+
+    waiver = _extract_fee_waivers(us_gaap)
+    if waiver is not None:
+        metrics["Fee Waivers / Hurdle Offset"] = waiver
 
     equity = _latest_xbrl_fact(us_gaap, ("StockholdersEquity",), "USD")
-    debt = _latest_xbrl_fact(
-        us_gaap, ("LongTermDebt", "DebtInstrumentCarryingAmount"), "USD"
-    )
+    debt = _latest_xbrl_fact(us_gaap, _DEBT_TAGS, "USD")
     cash = _latest_xbrl_fact(
         us_gaap, ("CashAndCashEquivalentsAtCarryingValue", "Cash"), "USD"
     )
@@ -348,20 +494,81 @@ def _match_pct(
     return None
 
 
-def extract_bdc_filing_text_metrics(html: str) -> dict[str, float]:
-    """Extract high-precision non-accrual, first-lien, and granularity metrics.
+def _extract_first_lien_from_tables(tables: list[list[list[str]]]) -> float | None:
+    for tbl in tables:
+        if len(tbl) > 35:
+            continue
+        flat = " ".join(" ".join(r) for r in tbl).lower()
+        if "first lien" not in flat and "first-lien" not in flat:
+            continue
+        if "spread" in flat or "maturity" in flat:
+            continue
+        for row in tbl:
+            label = row[0].lower() if row else ""
+            if "first lien" not in label and "first-lien" not in label:
+                continue
+            for cell in row[1:]:
+                m = _PCT_TOKEN_RE.search(cell)
+                if m:
+                    pct = float(m.group(1))
+                    if 35.0 <= pct <= 100.0:
+                        return round(pct / 100.0, 4)
+    return None
 
-    Explicitly ignores yield/interest-rate sentences and returns only values
-    that pass sanity bounds so uncertain fields remain ``NA``.
+
+def _extract_watchlist_from_tables(tables: list[list[list[str]]]) -> str | None:
+    for tbl in tables:
+        if not (4 <= len(tbl) <= 18):
+            continue
+        flat = " ".join(" ".join(r) for r in tbl).lower()
+        if not any(
+            k in flat for k in ("risk rating", "internal rating", "investment rating")
+        ):
+            continue
+        rating_pcts: dict[int, list[float]] = {}
+        for row in tbl:
+            if not row:
+                continue
+            head = row[0].strip()
+            m_rat = re.match(
+                r"^(?:rating\s*|grade\s*|category\s*)?([345])\b", head, re.I
+            )
+            if not m_rat:
+                continue
+            pcts = [
+                float(pm.group(1))
+                for cell in row[1:]
+                for pm in _PCT_TOKEN_RE.finditer(cell)
+                if 0.0 <= float(pm.group(1)) <= 100.0
+            ]
+            if pcts:
+                rating_pcts[int(m_rat.group(1))] = pcts
+        if rating_pcts:
+            cur_sum = sum(vals[0] for vals in rating_pcts.values())
+            if all(len(vals) >= 2 for vals in rating_pcts.values()):
+                prior_sum = sum(vals[1] for vals in rating_pcts.values())
+                diff = round(cur_sum - prior_sum, 1)
+                trend = (
+                    "Rising" if diff > 0.5 else ("Falling" if diff < -0.5 else "Stable")
+                )
+                return f"{trend} ({cur_sum:.1f}% vs {prior_sum:.1f}%)"
+            return f"Ratings 3-5: {cur_sum:.1f}%"
+    return None
+
+
+def extract_bdc_filing_text_metrics(html: str) -> dict[str, CellValue]:
+    """Extract high-precision non-accrual, first-lien, UTI, and watchlist metrics.
 
     Args:
         html: Raw HTML string of a BDC's latest 10-Q or 10-K filing.
 
     Returns:
-        Dictionary of extracted decimal metrics.
+        Dictionary of extracted metrics (omitting uncertain values).
     """
     text = _strip_html(html)
-    out: dict[str, float] = {}
+    parser = _HtmlTableParser()
+    parser.feed(html)
+    out: dict[str, CellValue] = {}
 
     na_fv = _match_pct(text, (_NA_FV_RE, _NA_FV_ALT_RE), 0.0, 25.0, reject_yield=True)
     if na_fv is not None:
@@ -371,13 +578,25 @@ def extract_bdc_filing_text_metrics(html: str) -> dict[str, float]:
     if na_cost is not None:
         out["Non-Accruals (% Cost)"] = na_cost
 
-    first_lien = _match_pct(text, (_FIRST_LIEN_PCT_RE, _FIRST_LIEN_ALT_RE), 30.0, 100.0)
+    first_lien = _extract_first_lien_from_tables(parser.tables) or _match_pct(
+        text, (_FIRST_LIEN_PCT_RE, _FIRST_LIEN_ALT_RE), 35.0, 100.0
+    )
     if first_lien is not None:
         out["First-Lien %"] = first_lien
 
     cos_match = _PORTFOLIO_COS_RE.search(text)
     if cos_match and 20 <= int(cos_match.group(1)) <= 1000:
         out["Average Position Size %"] = round(1.0 / int(cos_match.group(1)), 4)
+
+    uti_match = _SPILLOVER_RE.search(text)
+    if uti_match:
+        uti = float(uti_match.group(1))
+        if 0.0 < uti <= 20.0:
+            out["UTI / Spillover per Share"] = round(uti, 4)
+
+    watchlist = _extract_watchlist_from_tables(parser.tables)
+    if watchlist is not None:
+        out["Watchlist Trend (Ratings 3–5)"] = watchlist
 
     return out
 
@@ -452,7 +671,7 @@ def _fetch_cached_filing_metrics(
     user_agent: str,
     client: requests.Session,
     on_progress: Callable[[str], None] | None,
-) -> tuple[dict[str, float], str]:
+) -> tuple[dict[str, CellValue], str]:
     headers = {"User-Agent": user_agent}
     try:
         sub_resp = client.get(
@@ -463,18 +682,16 @@ def _fetch_cached_filing_metrics(
     if not sub_resp.ok:
         return {}, ""
     recent = (sub_resp.json().get("filings") or {}).get("recent") or {}
-    forms = recent.get("form") or []
-    for i, form in enumerate(forms):
+    for i, form in enumerate(recent.get("form") or []):
         if form not in ("10-Q", "10-K"):
             continue
         acc = str(recent["accessionNumber"][i])
+        cache_key = f"{BDC_PARSE_CACHE_VERSION}:{acc}"
         doc = str(recent["primaryDocument"][i])
         fdate = str(recent["filingDate"][i])
-        cached = cache.get(cik, acc)
+        cached = cache.get(cik, cache_key)
         if cached is not None:
-            return {
-                k: float(v) for k, v in cached.items()
-            }, f"SEC {form} ({fdate}, cached)"
+            return cached, f"SEC {form} ({fdate}, cached)"
         if on_progress:
             on_progress(f"  Downloading {form} ({fdate}) for CIK {cik}...")
         url = SEC_ARCHIVE_URL.format(
@@ -487,7 +704,7 @@ def _fetch_cached_filing_metrics(
         if not doc_resp.ok:
             return {}, ""
         parsed = extract_bdc_filing_text_metrics(doc_resp.text)
-        cache.put(cik, acc, fdate, str(form), parsed)
+        cache.put(cik, cache_key, fdate, str(form), parsed)
         return parsed, f"SEC {form} ({fdate})"
     return {}, ""
 
