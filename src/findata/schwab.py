@@ -410,12 +410,12 @@ def to_schwab_quote_symbol(symbol: str) -> str:
     return cleaned
 
 
-def fetch_quote_metadata(
+def fetch_quote_snapshot(
     config: SchwabConfig,
     symbols: Collection[str],
     session: requests.Session | None = None,
-) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
-    """Fetch Schwab fundamental metrics and reference descriptions.
+) -> tuple[dict[str, dict[str, Any]], dict[str, str], dict[str, float]]:
+    """Fetch Schwab fundamentals, reference descriptions, and last prices.
 
     Args:
         config: Schwab OAuth app configuration.
@@ -423,15 +423,15 @@ def fetch_quote_metadata(
         session: Optional requests session for HTTP calls.
 
     Returns:
-        Tuple of ``(fundamentals_by_symbol, descriptions_by_symbol)`` keyed by
-        the original input symbols.
+        Tuple of ``(fundamentals, descriptions, prices)`` keyed by original
+        input symbols.
 
     Raises:
         SchwabError: If authentication or the Market Data request fails.
     """
     unique = sorted({s.strip() for s in symbols if s.strip()})
     if not unique:
-        return {}, {}
+        return {}, {}, {}
     quote_to_orig: dict[str, list[str]] = {}
     for orig in unique:
         quote_to_orig.setdefault(to_schwab_quote_symbol(orig), []).append(orig)
@@ -455,15 +455,39 @@ def fetch_quote_metadata(
         raise SchwabError("Schwab market data response was not an object.")
     fundamentals: dict[str, dict[str, Any]] = {}
     descriptions: dict[str, str] = {}
+    prices: dict[str, float] = {}
     for quote_sym, entry in data.items():
         if quote_sym == "errors" or not isinstance(entry, dict):
             continue
         fund = dict(entry.get("fundamental") or {})
         desc = (entry.get("reference") or {}).get("description")
+        quote = entry.get("quote") or {}
+        raw_px = quote.get("lastPrice") or quote.get("closePrice") or quote.get("mark")
+        px = (
+            round(float(raw_px), 4)
+            if isinstance(raw_px, (int, float))
+            and not isinstance(raw_px, bool)
+            and raw_px > 0
+            else None
+        )
         for orig_sym in quote_to_orig.get(quote_sym, [quote_sym]):
             fundamentals[orig_sym] = fund
             if isinstance(desc, str) and desc:
                 descriptions[orig_sym] = desc
+            if px is not None:
+                prices[orig_sym] = px
+    return fundamentals, descriptions, prices
+
+
+def fetch_quote_metadata(
+    config: SchwabConfig,
+    symbols: Collection[str],
+    session: requests.Session | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """Fetch Schwab fundamental metrics and reference descriptions."""
+    fundamentals, descriptions, _ = fetch_quote_snapshot(
+        config, symbols, session=session
+    )
     return fundamentals, descriptions
 
 

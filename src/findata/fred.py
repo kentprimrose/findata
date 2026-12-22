@@ -9,6 +9,10 @@ from typing import Any
 import requests
 
 FRED_OBSERVATIONS_URL = "https://api.stlouisfed.org/fred/series/observations"
+TREASURY_AUCTIONS_URL = (
+    "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/"
+    "v1/accounting/od/auctions_query"
+)
 DEFAULT_FRED_KEY_PATH = "~/.config/findata/fred.key"
 
 # metric_name -> (series_id, scale_to_decimal)
@@ -20,6 +24,7 @@ FRED_SERIES: dict[str, tuple[str, bool]] = {
     "Reverse Repo Balance (RRPONTSYD)": ("RRPONTSYD", False),
     "Treasury General Account (WTREGEN)": ("WTREGEN", False),
     "HY Credit Spread (OAS)": ("BAMLH0A0HYM2", True),
+    "5-Year Treasury Yield (DGS5)": ("DGS5", True),
 }
 
 
@@ -152,3 +157,81 @@ def fetch_fred_macro_metrics(
     if regime != "NA":
         metrics["Macro Liquidity Regime"] = (regime, "Derived (FRED HY OAS / VIX)")
     return metrics
+
+
+def summarize_treasury_mix(auctions: list[dict[str, Any]]) -> tuple[str, str] | None:
+    """Compute trailing T-Bill share vs Notes/Bonds from Treasury auction rows.
+
+    Args:
+        auctions: Auction dicts containing ``security_type``, ``offering_amt``,
+            and ``issue_date``.
+
+    Returns:
+        Tuple of ``(formatted_mix_string, source_label)`` or ``None``.
+    """
+    bill_total = 0.0
+    coupon_total = 0.0
+    latest_date = ""
+    for row in auctions:
+        sec_type = str(row.get("security_type") or "")
+        raw_amt = row.get("offering_amt")
+        issue_date = str(row.get("issue_date") or "")
+        if issue_date > latest_date:
+            latest_date = issue_date
+        try:
+            amt = float(raw_amt) if raw_amt not in (None, "") else 0.0
+        except TypeError, ValueError:
+            continue
+        if amt <= 0:
+            continue
+        if sec_type == "Bill":
+            bill_total += amt
+        elif sec_type in ("Note", "Bond"):
+            coupon_total += amt
+
+    total = bill_total + coupon_total
+    if total <= 0:
+        return None
+    bill_pct = round(100.0 * bill_total / total, 1)
+    coupon_pct = round(100.0 - bill_pct, 1)
+    label = f"{bill_pct}% Bills / {coupon_pct}% Coupons"
+    source = (
+        f"US Treasury Fiscal Data ({latest_date})"
+        if latest_date
+        else "US Treasury Fiscal Data"
+    )
+    return label, source
+
+
+def fetch_treasury_bill_coupon_mix(
+    session: requests.Session | None = None,
+    page_size: int = 100,
+) -> tuple[str, str] | None:
+    """Fetch recent US Treasury auctions and compute T-Bill vs coupon mix.
+
+    Args:
+        session: Optional requests session for HTTP calls.
+        page_size: Number of most recent auction rows to aggregate.
+
+    Returns:
+        Tuple of ``(formatted_mix_string, source_label)`` or ``None``.
+    """
+    client = session or requests.Session()
+    try:
+        resp = client.get(
+            TREASURY_AUCTIONS_URL,
+            params={
+                "fields": "issue_date,security_type,offering_amt",
+                "sort": "-issue_date",
+                "page[size]": page_size,
+            },
+            timeout=15,
+        )
+    except requests.RequestException:
+        return None
+    if not resp.ok:
+        return None
+    data = resp.json().get("data")
+    if not isinstance(data, list):
+        return None
+    return summarize_treasury_mix(data)

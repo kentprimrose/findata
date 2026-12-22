@@ -11,6 +11,7 @@ dependencies = [
 
 [project.scripts]
 findata = "findata.cli:main"
+findata-backfill = "findata.history:main"
 
 [dependency-groups]
 dev = [

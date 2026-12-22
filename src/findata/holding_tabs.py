@@ -1,4 +1,4 @@
-"""Per-holding research tab builders and shared Economic Data tab."""
+"""Per-holding research tab builders (type-scoped) and Economic Data tab."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ DIVIDEND_FREQ_LABELS: dict[int, str] = {
     12: "Monthly",
 }
 
-_TIER1_BDC_BUZZ_METRICS: tuple[str, ...] = (
+_BDC_BUZZ_METRICS: tuple[str, ...] = (
     "BDC Tier (1–4)",
     "Normalized Core NII / Share",
     "Normalized Core NII Coverage",
@@ -40,7 +40,7 @@ _TIER1_BDC_BUZZ_METRICS: tuple[str, ...] = (
     "14-Day RSI",
 )
 
-_TIER1_SYSTEMATIC_INCOME_METRICS: tuple[str, ...] = (
+_VALUATION_METRICS: tuple[str, ...] = (
     "Valn-Adj NAV TR (1Y)",
     "Valn-Adj NAV TR (3Y)",
     "Valn-Adj NAV TR (5Y)",
@@ -48,6 +48,10 @@ _TIER1_SYSTEMATIC_INCOME_METRICS: tuple[str, ...] = (
     "Discount Z-Score (5Y)",
     "DSSP (Discount Spread vs Peers)",
     "YSSP (Yield Spread vs Peers)",
+)
+
+_CEF_METRICS: tuple[str, ...] = (
+    *_VALUATION_METRICS,
     "Covered Yield",
     "Distribution Coverage",
     "UNII / Annual Distribution",
@@ -56,6 +60,9 @@ _TIER1_SYSTEMATIC_INCOME_METRICS: tuple[str, ...] = (
     "Management Fee %",
     "Post-Discount Fee Drag",
     "Term-Fund Pull-to-Par Uplift",
+)
+
+_FIXED_INCOME_METRICS: tuple[str, ...] = (
     "Par / Liquidation Value",
     "Call Date",
     "Call Price",
@@ -72,6 +79,8 @@ _ECONOMIC_METRICS: tuple[tuple[str, str], ...] = (
     ("Tier 1 — BDC Buzz", "ICE BofA Single-B Effective Yield"),
     ("Tier 1 — BDC Buzz", "VIX"),
     ("Tier 1 — BDC Buzz", "CNN Fear & Greed"),
+    ("Tier 1 — Systematic Income", "Overnight SOFR"),
+    ("Tier 1 — Systematic Income", "5-Year Treasury Yield (DGS5)"),
     ("Tier 2 — The Money Printer", "Fed Balance Sheet (WALCL)"),
     ("Tier 2 — The Money Printer", "Bank Reserve Balances (WRESBAL)"),
     ("Tier 2 — The Money Printer", "Reverse Repo Balance (RRPONTSYD)"),
@@ -145,7 +154,8 @@ def _aggregate_positions(
     return agg
 
 
-def _regular_div_per_share(fundamental: Mapping[str, Any]) -> float | str:
+def regular_div_per_share(fundamental: Mapping[str, Any]) -> float | None:
+    """Compute per-period cash dividend from Schwab ``divAmount`` and ``divFreq``."""
     raw_amt = fundamental.get("divAmount")
     raw_freq = fundamental.get("divFreq")
     if (
@@ -157,7 +167,7 @@ def _regular_div_per_share(fundamental: Mapping[str, Any]) -> float | str:
         and raw_freq > 0
     ):
         return round(float(raw_amt) / float(raw_freq), 4)
-    return "NA"
+    return None
 
 
 def _overview_rows(
@@ -165,6 +175,7 @@ def _overview_rows(
     rec: Mapping[str, Any],
     fundamental: Mapping[str, Any],
     desc: str,
+    sec_type: str,
     nav_type: str,
     nav_val: float | None,
 ) -> list[list[CellValue]]:
@@ -184,7 +195,6 @@ def _overview_rows(
         and float(raw_yield) > 0
         else "NA"
     )
-    sec_type = classify_security_type(sym, rec["asset_type"], desc, nav_type) or "NA"
     cost_basis: CellValue = (
         round(rec["cost_basis_sum"], 2) if rec["has_all_basis"] else "NA"
     )
@@ -195,9 +205,9 @@ def _overview_rows(
         else ("SEC EDGAR" if nav_type == "BDC" else "NA")
     )
 
-    return [
+    rows: list[list[CellValue]] = [
         ["Overview", "Symbol", sym, "Schwab"],
-        ["Overview", "Type", sec_type, "Derived"],
+        ["Overview", "Type", sec_type or "NA", "Derived"],
         ["Overview", "Description", desc or "NA", "Schwab" if desc else "NA"],
         ["Overview", "Total Quantity", rec["qty"], "Schwab"],
         [
@@ -254,14 +264,79 @@ def _overview_rows(
             div_yield,
             "Schwab" if div_yield != "NA" else "NA",
         ],
-        ["Overview", "NAV", nav_cell, nav_source if nav_cell != "NA" else "NA"],
-        [
-            "Overview",
-            "Premium/Discount",
-            '=IF(AND(ISNUMBER(C6),ISNUMBER(C14),C14>0),(C6-C14)/C14,"NA")',
-            "Formula",
-        ],
     ]
+    if sec_type in ("BDC", "CEF"):
+        rows.append(
+            ["Overview", "NAV", nav_cell, nav_source if nav_cell != "NA" else "NA"]
+        )
+        rows.append(
+            [
+                "Overview",
+                "Premium/Discount",
+                '=IF(AND(ISNUMBER(C6),ISNUMBER(C14),C14>0),(C6-C14)/C14,"NA")',
+                "Formula",
+            ]
+        )
+    return rows
+
+
+def _metric_row(
+    rubric: str,
+    metric: str,
+    sym_metrics: Mapping[str, tuple[CellValue, str]],
+    rsi_val: float | None,
+) -> list[CellValue]:
+    if metric == "14-Day RSI" and rsi_val is not None:
+        return [rubric, metric, rsi_val, "Schwab Price History"]
+    if metric in sym_metrics:
+        val, src = sym_metrics[metric]
+        return [rubric, metric, val, src]
+    return [rubric, metric, "NA", "NA"]
+
+
+def _rubric_rows_for_type(
+    sec_type: str,
+    fund: Mapping[str, Any],
+    sym_metrics: Mapping[str, tuple[CellValue, str]],
+    rsi_val: float | None,
+) -> list[list[CellValue]]:
+    rows: list[list[CellValue]] = []
+    if sec_type == "BDC":
+        reg_div = regular_div_per_share(fund)
+        rows.append(
+            [
+                "Tier 1 — BDC Buzz",
+                "Regular Dividend / Share",
+                reg_div if reg_div is not None else "NA",
+                "Schwab" if reg_div is not None else "NA",
+            ]
+        )
+        for metric in _BDC_BUZZ_METRICS:
+            rows.append(_metric_row("Tier 1 — BDC Buzz", metric, sym_metrics, rsi_val))
+        for metric in (*_VALUATION_METRICS, "Issuer Asset Coverage"):
+            rows.append(
+                _metric_row("Tier 1 — Systematic Income", metric, sym_metrics, rsi_val)
+            )
+        return rows
+
+    if sec_type == "CEF":
+        rows.append(_metric_row("Technicals", "14-Day RSI", sym_metrics, rsi_val))
+        for metric in _CEF_METRICS:
+            rows.append(
+                _metric_row("Tier 1 — Systematic Income", metric, sym_metrics, rsi_val)
+            )
+        return rows
+
+    if sec_type in ("PFD", "Note"):
+        rows.append(_metric_row("Technicals", "14-Day RSI", sym_metrics, rsi_val))
+        for metric in _FIXED_INCOME_METRICS:
+            rows.append(
+                _metric_row("Tier 1 — Systematic Income", metric, sym_metrics, rsi_val)
+            )
+        return rows
+
+    rows.append(_metric_row("Technicals", "14-Day RSI", sym_metrics, rsi_val))
+    return rows
 
 
 def build_economic_data_rows(
@@ -299,8 +374,9 @@ def build_holding_tabs(
     descriptions: Mapping[str, str] | None = None,
     nav_types: Mapping[str, str] | None = None,
     rsi_by_symbol: Mapping[str, float] | None = None,
+    symbol_metrics: Mapping[str, Mapping[str, tuple[CellValue, str]]] | None = None,
 ) -> dict[str, list[list[CellValue]]]:
-    """Build one ticker-specific research tab per currently held symbol.
+    """Build one type-scoped research tab per currently held symbol.
 
     Args:
         accounts: Account objects returned by ``fetch_accounts_with_positions``.
@@ -314,6 +390,8 @@ def build_holding_tabs(
         descriptions: Optional mapping of symbol to Schwab reference description.
         nav_types: Optional mapping of uppercase symbol to ``CEF`` or ``BDC``.
         rsi_by_symbol: Optional mapping of uppercase symbol to 14-day RSI.
+        symbol_metrics: Optional per-symbol dictionary of ``metric -> (val, src)``
+            merged from SQLite history, fixed-income terms, and SEC filings.
 
     Returns:
         Sorted mapping of ``symbol -> rows`` for every currently held symbol.
@@ -330,12 +408,16 @@ def build_holding_tabs(
     desc_lookup = descriptions or {}
     type_lookup = nav_types or {}
     rsi_lookup = rsi_by_symbol or {}
+    extra_lookup = symbol_metrics or {}
 
     tabs: dict[str, list[list[CellValue]]] = {}
     for sym in sorted(agg):
         rec = agg[sym]
         fund = fund_lookup.get(sym, {})
         desc = desc_lookup.get(sym) or rec["description"]
+        nav_type = type_lookup.get(sym, "")
+        sec_type = classify_security_type(sym, rec["asset_type"], desc, nav_type)
+
         rows: list[list[CellValue]] = [list(HOLDING_TAB_HEADERS)]
         rows.extend(
             _overview_rows(
@@ -343,34 +425,18 @@ def build_holding_tabs(
                 rec,
                 fund,
                 desc,
-                type_lookup.get(sym, ""),
+                sec_type,
+                nav_type,
                 nav_lookup.get(sym),
             )
         )
-
-        reg_div = _regular_div_per_share(fund)
-        rows.append(
-            [
-                "Tier 1 — BDC Buzz",
-                "Regular Dividend / Share",
-                reg_div,
-                "Schwab" if reg_div != "NA" else "NA",
-            ]
+        rows.extend(
+            _rubric_rows_for_type(
+                sec_type,
+                fund,
+                extra_lookup.get(sym, {}),
+                rsi_lookup.get(sym),
+            )
         )
-        for metric in _TIER1_BDC_BUZZ_METRICS:
-            if metric == "14-Day RSI" and sym in rsi_lookup:
-                rows.append(
-                    [
-                        "Tier 1 — BDC Buzz",
-                        metric,
-                        rsi_lookup[sym],
-                        "Schwab Price History",
-                    ]
-                )
-            else:
-                rows.append(["Tier 1 — BDC Buzz", metric, "NA", "NA"])
-        for metric in _TIER1_SYSTEMATIC_INCOME_METRICS:
-            rows.append(["Tier 1 — Systematic Income", metric, "NA", "NA"])
-
         tabs[sym] = rows
     return tabs

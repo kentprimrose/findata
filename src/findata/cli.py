@@ -5,22 +5,41 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
+from findata.fixed_income import (
+    DEFAULT_SECURITY_TERMS,
+    TERMS_TAB_NAME,
+    SecurityTerm,
+    compute_fixed_income_metrics,
+    default_terms_rows,
+    fetch_nyfed_sofr,
+    issuer_tickers_from_terms,
+    parse_terms_rows,
+)
 from findata.fred import (
     DEFAULT_FRED_KEY_PATH,
     fetch_fred_macro_metrics,
+    fetch_treasury_bill_coupon_mix,
     load_fred_api_key,
+)
+from findata.history import (
+    DEFAULT_HISTORY_DB,
+    HistoryStore,
+    compute_history_metrics,
 )
 from findata.holding_tabs import (
     ECONOMIC_TAB_NAME,
     build_economic_data_rows,
     build_holding_tabs,
+    regular_div_per_share,
 )
 from findata.holdings import (
     CellValue,
     build_snapshot,
+    classify_security_type,
     compute_cost_basis,
     extract_account_names,
     extract_existing_navs,
@@ -34,12 +53,21 @@ from findata.schwab import (
     fetch_account_hashes,
     fetch_accounts_with_positions,
     fetch_daily_closes,
-    fetch_quote_metadata,
+    fetch_quote_snapshot,
     fetch_trade_history,
     load_schwab_config,
 )
+from findata.sec_bdc import (
+    DEFAULT_SEC_CACHE_DB,
+    derive_bdc_tier_and_target,
+    fetch_sec_credit_metrics,
+)
 from findata.sheets import SheetsClient, SheetsError
-from findata.technicals import compute_rsi_14, fetch_move_index
+from findata.technicals import (
+    compute_rsi_14,
+    compute_sentiment_proxy,
+    fetch_move_index,
+)
 
 DEFAULT_SCHWAB_CONFIG = "~/.config/findata/schwab.json"
 DEFAULT_GOOGLE_KEY = "~/.config/findata/google-sa.json"
@@ -80,6 +108,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Path to FRED API key file (default: {DEFAULT_FRED_KEY_PATH}).",
     )
     parser.add_argument(
+        "--history-db",
+        default=os.environ.get("FINDATA_HISTORY_DB", DEFAULT_HISTORY_DB),
+        help=f"Path to SQLite history database (default: {DEFAULT_HISTORY_DB}).",
+    )
+    parser.add_argument(
+        "--sec-cache",
+        default=os.environ.get("FINDATA_SEC_CACHE", DEFAULT_SEC_CACHE_DB),
+        help=f"Path to SQLite SEC filing cache (default: {DEFAULT_SEC_CACHE_DB}).",
+    )
+    parser.add_argument(
         "--spreadsheet-id",
         default=os.environ.get("FINDATA_SPREADSHEET_ID", DEFAULT_SPREADSHEET_ID),
         help="Target Google Spreadsheet ID.",
@@ -117,7 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _make_logger(verbose: bool):
+def _make_logger(verbose: bool) -> Callable[[str], None]:
     def log(message: str) -> None:
         if verbose:
             print(message, flush=True)
@@ -125,7 +163,18 @@ def _make_logger(verbose: bool):
     return log
 
 
+def _float_metric(
+    metrics: Mapping[str, tuple[CellValue, str]],
+    name: str,
+) -> float | None:
+    raw = metrics.get(name, (None, ""))[0]
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    return None
+
+
 def _collect_macro_metrics(
+    config: SchwabConfig,
     fred_key_path: Path,
     verbose: bool,
     log: Callable[[str], None],
@@ -143,11 +192,42 @@ def _collect_macro_metrics(
     else:
         log(f"FRED key not found at {fred_key_path}; skipping FRED metrics.")
 
+    log("Fetching Overnight SOFR from NY Fed...")
+    sofr = fetch_nyfed_sofr()
+    if sofr is not None:
+        sofr_val, sofr_dt = sofr
+        metrics["Overnight SOFR"] = (sofr_val, f"NY Fed SOFR ({sofr_dt})")
+        log(f"  Overnight SOFR: {sofr_val} [NY Fed SOFR ({sofr_dt})]")
+
     log("Fetching MOVE index from Yahoo Finance...")
     move_val = fetch_move_index()
     if move_val is not None:
         metrics["MOVE Index"] = (move_val, "Yahoo ^MOVE")
         log(f"  MOVE Index: {move_val} [Yahoo ^MOVE]")
+
+    log("Fetching T-Bill vs coupon issuance mix from US Treasury Fiscal Data...")
+    treasury_mix = fetch_treasury_bill_coupon_mix()
+    if treasury_mix is not None:
+        mix_val, mix_src = treasury_mix
+        metrics["T-Bill vs Coupon Issuance Mix"] = (mix_val, mix_src)
+        log(f"  T-Bill vs Coupon Issuance Mix: {mix_val} [{mix_src}]")
+
+    spy_rsi = compute_rsi_14(fetch_daily_closes(config, "SPY", months=3))
+    vix_num = _float_metric(metrics, "VIX")
+    oas_num = _float_metric(metrics, "HY Credit Spread (OAS)")
+    proxy = compute_sentiment_proxy(
+        vix=vix_num,
+        hy_oas_decimal=oas_num,
+        move=move_val,
+        spy_rsi=spy_rsi,
+    )
+    if proxy is not None:
+        score, label = proxy
+        metrics["CNN Fear & Greed"] = (
+            f"{score} ({label})",
+            "Derived Proxy (VIX/OAS/MOVE/SPY RSI)",
+        )
+        log(f"  CNN Fear & Greed proxy: {score} ({label})")
     return metrics
 
 
@@ -168,6 +248,188 @@ def _collect_rsi(
     return rsi_by_symbol
 
 
+def _load_or_seed_terms(
+    sheets: SheetsClient,
+    log: Callable[[str], None],
+) -> dict[str, SecurityTerm]:
+    sheets.ensure_tabs([TERMS_TAB_NAME])
+    rows = sheets.read_tab_values(TERMS_TAB_NAME)
+    if len(rows) < 2:
+        seed = default_terms_rows()
+        log(f"Seeding {TERMS_TAB_NAME} tab with {len(seed) - 1} security terms...")
+        sheets.replace_tab_values(TERMS_TAB_NAME, seed, value_input_option="RAW")
+        return dict(DEFAULT_SECURITY_TERMS)
+    parsed = parse_terms_rows(rows)
+    log(f"Loaded {len(parsed)} security terms from {TERMS_TAB_NAME} tab.")
+    return parsed
+
+
+def _build_types_by_symbol(
+    accounts: Sequence[dict[str, Any]],
+    descriptions: Mapping[str, str],
+    nav_types: Mapping[str, str],
+) -> dict[str, str]:
+    types: dict[str, str] = {}
+    for entry in accounts:
+        for pos in (entry.get("securitiesAccount") or {}).get("positions") or []:
+            inst = pos.get("instrument") or {}
+            sym = str(inst.get("symbol") or "").strip().upper()
+            if not sym or sym in types:
+                continue
+            asset_type = str(inst.get("assetType") or "")
+            desc = descriptions.get(sym) or str(inst.get("description") or "")
+            types[sym] = classify_security_type(
+                sym, asset_type, desc, nav_types.get(sym, "")
+            )
+    return types
+
+
+def _collect_symbol_metrics(
+    *,
+    symbols: set[str],
+    types_by_sym: Mapping[str, str],
+    prices: Mapping[str, float],
+    fundamentals: Mapping[str, Mapping[str, Any]],
+    fetched_navs: Mapping[str, float],
+    macro_metrics: Mapping[str, tuple[CellValue, str]],
+    terms: Mapping[str, SecurityTerm],
+    history_db_path: Path,
+    sec_cache_path: Path,
+    sec_user_agent: str,
+    verbose: bool,
+    log: Callable[[str], None],
+) -> dict[str, dict[str, tuple[CellValue, str]]]:
+    combined: dict[str, dict[str, tuple[CellValue, str]]] = {}
+
+    # 1. SQLite history analytics + daily append
+    current_yields = {
+        sym: round(float(fund["divYield"]) / 100.0, 6)
+        for sym, fund in fundamentals.items()
+        if isinstance(fund.get("divYield"), (int, float))
+        and not isinstance(fund.get("divYield"), bool)
+        and float(fund["divYield"]) > 0
+    }
+    log(f"Computing history metrics from {history_db_path}...")
+    with HistoryStore(history_db_path) as store:
+        hist_metrics = compute_history_metrics(
+            store,
+            symbols,
+            types_by_sym,
+            current_prices=prices,
+            current_navs=fetched_navs,
+            current_yields=current_yields,
+        )
+    for sym, mdict in hist_metrics.items():
+        combined.setdefault(sym, {}).update(mdict)
+
+    # 2. Preferred / Note fixed-income yield & call warning math
+    sofr_val = _float_metric(macro_metrics, "Overnight SOFR")
+    ust5y_val = _float_metric(macro_metrics, "5-Year Treasury Yield (DGS5)")
+    for sym, term in terms.items():
+        if sym not in symbols:
+            continue
+        raw_div_amt = (fundamentals.get(sym) or {}).get("divAmount")
+        div_override = (
+            float(raw_div_amt)
+            if isinstance(raw_div_amt, (int, float))
+            and not isinstance(raw_div_amt, bool)
+            and raw_div_amt > 0
+            else None
+        )
+        fi_metrics = compute_fixed_income_metrics(
+            term,
+            prices.get(sym),
+            annual_div_override=div_override,
+            sofr_decimal=sofr_val,
+            ust5y_decimal=ust5y_val,
+        )
+        combined.setdefault(sym, {}).update(fi_metrics)
+
+    # 3. SEC EDGAR XBRL + cached 10-Q extraction for BDCs & fixed-income issuers
+    bdc_divs = {
+        sym: regular_div_per_share(fundamentals.get(sym, {}))
+        for sym, sec_type in types_by_sym.items()
+        if sec_type == "BDC"
+    }
+    parent_issuers = {
+        sym: parent
+        for sym, parent in issuer_tickers_from_terms(terms).items()
+        if sym in symbols
+    }
+    if bdc_divs or parent_issuers:
+        log(
+            f"Fetching SEC EDGAR credit metrics ({len(bdc_divs)} BDCs, "
+            f"{len(parent_issuers)} preferred/note issuers)..."
+        )
+        sec_metrics = fetch_sec_credit_metrics(
+            bdc_divs,
+            parent_issuers,
+            cache_path=sec_cache_path,
+            sec_user_agent=sec_user_agent,
+            on_progress=log if verbose else None,
+        )
+        for sym, mdict in sec_metrics.items():
+            combined.setdefault(sym, {}).update(mdict)
+
+    # 4. Derive preliminary BDC Tier (1–4) & ST Target Price
+    single_b = _float_metric(macro_metrics, "ICE BofA Single-B Effective Yield")
+    for sym in bdc_divs:
+        sm = combined.setdefault(sym, {})
+        derived = derive_bdc_tier_and_target(
+            coverage=_float_metric(sm, "Normalized Core NII Coverage"),
+            non_accruals_fv=_float_metric(sm, "Non-Accruals (% Fair Value)"),
+            pik_pct=_float_metric(sm, "PIK % of Total Investment Income"),
+            roe=_float_metric(sm, "Multi-Year ROE"),
+            net_leverage=_float_metric(sm, "Net Debt / Equity"),
+            nav=fetched_navs.get(sym),
+            single_b_yield=single_b,
+        )
+        sm.update(derived)
+
+    return combined
+
+
+def _fetch_incremental_cost_basis(
+    config: SchwabConfig,
+    needed_by_account: Mapping[str, set[str]],
+    *,
+    skip_history: bool,
+    history_years: int,
+    verbose: bool,
+    log: Callable[[str], None],
+) -> tuple[dict[str, dict[str, float]], int, int]:
+    if skip_history:
+        log("Skipping trade history fetch (--skip-history).")
+        return {}, 0, 0
+    if not needed_by_account:
+        log("All open positions match spreadsheet; skipping trade history fetch.")
+        return {}, 0, 0
+    recalc_positions = sum(len(syms) for syms in needed_by_account.values())
+    log(
+        f"{recalc_positions} open positions across {len(needed_by_account)} "
+        "accounts need cost basis recalculation."
+    )
+    log("Fetching Schwab account hashes...")
+    account_hashes = {
+        acct_num: acct_hash
+        for acct_num, acct_hash in fetch_account_hashes(config).items()
+        if acct_num in needed_by_account
+    }
+    trade_history = fetch_trade_history(
+        config,
+        account_hashes,
+        years=history_years,
+        on_progress=log if verbose else None,
+    )
+    trade_count = sum(len(txs) for txs in trade_history.values())
+    log(f"Computing cost basis from {trade_count} trade transactions...")
+    basis = {
+        acct_num: compute_cost_basis(txs, symbols=needed_by_account[acct_num])
+        for acct_num, txs in trade_history.items()
+    }
+    return basis, trade_count, recalc_positions
+
+
 def run(args: argparse.Namespace) -> int:
     """Execute the holdings load workflow.
 
@@ -186,11 +448,6 @@ def run(args: argparse.Namespace) -> int:
         raise SchwabError(
             "Schwab returned 0 accounts; aborting to avoid clearing the spreadsheet."
         )
-    total_positions = sum(
-        len((entry.get("securitiesAccount") or {}).get("positions") or [])
-        for entry in accounts
-    )
-    log(f"Fetched {len(accounts)} accounts and {total_positions} positions.")
     mask_accounts = not args.unmask_accounts
 
     log(f"Connecting to Google Sheets ({args.spreadsheet_id})...")
@@ -211,18 +468,14 @@ def run(args: argparse.Namespace) -> int:
     existing_combined_rows = sheets.read_tab_values(COMBINED_TAB)
     existing_positions = extract_existing_positions(existing_combined_rows)
     existing_navs = extract_existing_navs(existing_combined_rows)
-    log(
-        f"Found {len(account_names)} named accounts, "
-        f"{len(existing_positions)} existing positions with cost basis, and "
-        f"{len(existing_navs)} existing NAV values."
-    )
     symbols = {
-        str((pos.get("instrument") or {}).get("symbol") or "")
+        str((pos.get("instrument") or {}).get("symbol") or "").strip().upper()
         for entry in accounts
         for pos in (entry.get("securitiesAccount") or {}).get("positions") or []
+        if (pos.get("instrument") or {}).get("symbol")
     }
-    log(f"Fetching Schwab dividend/fundamental data for {len(symbols)} symbols...")
-    fundamentals, descriptions = fetch_quote_metadata(config, symbols)
+    log(f"Fetching Schwab quotes & fundamentals for {len(symbols)} symbols...")
+    fundamentals, descriptions, prices = fetch_quote_snapshot(config, symbols)
     sec_user_agent = os.environ.get("FINDATA_SEC_USER_AGENT", DEFAULT_SEC_USER_AGENT)
     log("Fetching NAVs for CEFs (Yahoo X<SYM>X) and BDCs (SEC EDGAR)...")
     fetched_navs, nav_types = fetch_navs_with_sources(
@@ -231,48 +484,22 @@ def run(args: argparse.Namespace) -> int:
         sec_user_agent=sec_user_agent,
         on_progress=log if args.verbose else None,
     )
-    log(f"Fetched {len(fetched_navs)} NAV values.")
+
     needed_by_account = positions_needing_cost_basis(
         accounts,
         existing_positions,
         mask_accounts=mask_accounts,
         account_names=account_names,
     )
-    recalc_positions = sum(len(syms) for syms in needed_by_account.values())
+    cost_basis_by_account, trade_count, recalculated = _fetch_incremental_cost_basis(
+        config,
+        needed_by_account,
+        skip_history=args.skip_history,
+        history_years=args.history_years,
+        verbose=args.verbose,
+        log=log,
+    )
 
-    cost_basis_by_account: dict[str, dict[str, float]] = {}
-    trade_count = 0
-    recalculated = 0
-    if args.skip_history:
-        log("Skipping trade history fetch (--skip-history).")
-    elif not needed_by_account:
-        log("All open positions match spreadsheet; skipping trade history fetch.")
-    else:
-        log(
-            f"{recalc_positions} open positions across {len(needed_by_account)} "
-            "accounts need cost basis recalculation."
-        )
-        log("Fetching Schwab account hashes...")
-        account_hashes = {
-            acct_num: acct_hash
-            for acct_num, acct_hash in fetch_account_hashes(config).items()
-            if acct_num in needed_by_account
-        }
-        trade_history = fetch_trade_history(
-            config,
-            account_hashes,
-            years=args.history_years,
-            on_progress=log if args.verbose else None,
-        )
-        trade_count = sum(len(txs) for txs in trade_history.values())
-        log(f"Computing cost basis from {trade_count} trade transactions...")
-        cost_basis_by_account = {
-            acct_num: compute_cost_basis(txs, symbols=needed_by_account[acct_num])
-            for acct_num, txs in trade_history.items()
-        }
-        recalculated = recalc_positions
-
-    log("Building snapshot rows...")
     snapshot = build_snapshot(
         accounts,
         mask_accounts=mask_accounts,
@@ -287,56 +514,61 @@ def run(args: argparse.Namespace) -> int:
     )
 
     if args.dry_run:
+        recalc_needed = sum(len(s) for s in needed_by_account.values())
         print(
             f"Dry run complete: {snapshot.account_count} accounts, "
             f"{snapshot.position_count} positions, "
-            f"{recalc_positions} needing cost basis recalculation "
+            f"{recalc_needed} needing cost basis recalculation "
             f"({len(needed_by_account)} accounts, {trade_count} trades fetched)."
         )
         return 0
 
-    log(f"Writing {ACCOUNTS_TAB} tab ({len(snapshot.account_rows)} rows)...")
+    log(f"Writing {ACCOUNTS_TAB} and {COMBINED_TAB} tabs...")
     accounts_cells = sheets.replace_tab_values(
-        ACCOUNTS_TAB,
-        snapshot.account_rows,
-        value_input_option="RAW",
+        ACCOUNTS_TAB, snapshot.account_rows, value_input_option="RAW"
     )
-    log(f"Writing {COMBINED_TAB} tab ({len(snapshot.combined_rows)} rows)...")
     combined_cells = sheets.replace_tab_values(
-        COMBINED_TAB,
-        snapshot.combined_rows,
-        value_input_option="USER_ENTERED",
+        COMBINED_TAB, snapshot.combined_rows, value_input_option="USER_ENTERED"
     )
-    log(f"Hiding Account Num column (B) on {COMBINED_TAB}...")
     sheets.hide_column(COMBINED_TAB, 1)
 
-    tab_titles = list(snapshot.account_tabs)
     created_tabs = sheets.ensure_account_tabs_from_template(
-        COMBINED_TAB,
-        tab_titles,
-        start_index=2,
+        COMBINED_TAB, list(snapshot.account_tabs), start_index=2
     )
     if created_tabs:
         log(f"Created {len(created_tabs)} account tabs: {', '.join(created_tabs)}")
     for tab_title, tab_rows in snapshot.account_tabs.items():
         log(f"Writing {tab_title} tab ({len(tab_rows)} rows)...")
         sheets.replace_tab_values(
-            tab_title,
-            tab_rows,
-            value_input_option="USER_ENTERED",
+            tab_title, tab_rows, value_input_option="USER_ENTERED"
         )
 
-    macro_metrics = _collect_macro_metrics(Path(args.fred_key), args.verbose, log)
+    macro_metrics = _collect_macro_metrics(
+        config, Path(args.fred_key), args.verbose, log
+    )
     rsi_by_symbol = _collect_rsi(config, symbols, log)
+    terms = _load_or_seed_terms(sheets, log)
+    types_by_sym = _build_types_by_symbol(accounts, descriptions, nav_types)
+    symbol_metrics = _collect_symbol_metrics(
+        symbols=symbols,
+        types_by_sym=types_by_sym,
+        prices=prices,
+        fundamentals=fundamentals,
+        fetched_navs=fetched_navs,
+        macro_metrics=macro_metrics,
+        terms=terms,
+        history_db_path=Path(args.history_db),
+        sec_cache_path=Path(args.sec_cache),
+        sec_user_agent=sec_user_agent,
+        verbose=args.verbose,
+        log=log,
+    )
 
     economic_rows = build_economic_data_rows(macro_metrics)
-    log(f"Ensuring {ECONOMIC_TAB_NAME} tab...")
     sheets.ensure_tabs([ECONOMIC_TAB_NAME])
     log(f"Writing {ECONOMIC_TAB_NAME} tab ({len(economic_rows)} rows)...")
     sheets.replace_tab_values(
-        ECONOMIC_TAB_NAME,
-        economic_rows,
-        value_input_option="USER_ENTERED",
+        ECONOMIC_TAB_NAME, economic_rows, value_input_option="USER_ENTERED"
     )
 
     holding_tabs = build_holding_tabs(
@@ -350,8 +582,8 @@ def run(args: argparse.Namespace) -> int:
         descriptions=descriptions,
         nav_types=nav_types,
         rsi_by_symbol=rsi_by_symbol,
+        symbol_metrics=symbol_metrics,
     )
-    log(f"Ensuring {len(holding_tabs)} per-holding rubric tabs...")
     sheets.ensure_tabs(list(holding_tabs))
     for sym, tab_rows in holding_tabs.items():
         log(f"Writing holding tab {sym} ({len(tab_rows)} rows)...")
@@ -361,7 +593,8 @@ def run(args: argparse.Namespace) -> int:
         f"Loaded {snapshot.account_count} accounts ({accounts_cells} cells), "
         f"{snapshot.position_count} positions ({combined_cells} cells; "
         f"{recalculated} cost basis recalculated), "
-        f"{len(snapshot.account_tabs)} account tabs, and "
+        f"{len(snapshot.account_tabs)} account tabs, "
+        f"{ECONOMIC_TAB_NAME}, {TERMS_TAB_NAME}, and "
         f"{len(holding_tabs)} holding tabs into {args.spreadsheet_id}."
     )
     return 0
