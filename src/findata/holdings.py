@@ -28,6 +28,8 @@ COMBINED_HEADERS: list[str] = [
     "Dividend\n%",
     "NAV",
     "Premium/\nDiscount",
+    "Portfolio\nPercent",
+    "Target\nPercent",
 ]
 
 _MATURITY_RE = re.compile(r"\b20\d{2}\b")
@@ -114,9 +116,19 @@ def sanitize_sheet_title(name: str) -> str:
     return (cleaned or "Account")[:100]
 
 
-def _fill_combined_formulas(rows: list[list[CellValue]]) -> None:
-    """Populate row-relative formulas in place for a Combined-format table."""
+def _fill_combined_formulas(
+    rows: list[list[CellValue]],
+    *,
+    symbol_tab_ids: Mapping[str, int] | None = None,
+    is_account_tab: bool = False,
+) -> None:
+    """Populate row-relative formulas and symbol tab links for Combined-format rows."""
+    tab_ids = symbol_tab_ids or {}
     for idx, row in enumerate(rows, start=2):
+        raw_sym = str(row[2]).strip()
+        if raw_sym.upper() in tab_ids:
+            gid = tab_ids[raw_sym.upper()]
+            row[2] = f'=HYPERLINK("#gid={gid}","{raw_sym}")'
         row[0] = (
             f'=IFERROR(INDEX(Accounts!$C$2:$C,MATCH(B{idx},Accounts!$A$2:$A,0)),"")'
         )
@@ -126,6 +138,13 @@ def _fill_combined_formulas(rows: list[list[CellValue]]) -> None:
             f"=IF(AND(ISNUMBER(F{idx}),ISNUMBER(M{idx}),M{idx}>0),"
             f'(F{idx}-M{idx})/M{idx},"")'
         )
+        row[14] = (
+            f"=IFERROR(SUMIF(Combined!$C$2:$C,C{idx},Combined!$G$2:$G)"
+            "/SUM(Combined!$G$2:$G),0)"
+        )
+        if is_account_tab:
+            lookup = f"INDEX(Combined!$P$2:$P,MATCH(C{idx},Combined!$C$2:$C,0))"
+            row[15] = f'=IFERROR(IF({lookup}="","",{lookup}),"")'
 
 
 def _unique_tab_title(base: str, used: set[str]) -> str:
@@ -275,6 +294,50 @@ def extract_existing_navs(
         if account and symbol and nav is not None:
             navs[(account, symbol)] = nav
     return navs
+
+
+def _parse_sheet_percent(raw: str) -> float | None:
+    cleaned = raw.strip().replace(",", "")
+    if not cleaned:
+        return None
+    is_pct = cleaned.endswith("%")
+    num_str = cleaned[:-1].strip() if is_pct else cleaned
+    try:
+        val = float(num_str)
+    except ValueError:
+        return None
+    return round(val / 100.0, 6) if is_pct else round(val, 6)
+
+
+def extract_existing_target_percents(
+    rows: Sequence[Sequence[str]],
+) -> dict[str, float]:
+    """Read existing ``Symbol -> Target Percent`` decimals from Combined.
+
+    Args:
+        rows: Raw rows returned from the ``Combined`` tab (including header row).
+
+    Returns:
+        Mapping of uppercase symbol to target portfolio percentage as a decimal
+        (e.g. ``0.05`` for ``5%``).
+    """
+    if not rows:
+        return {}
+    header = _normalize_header(rows[0])
+    if "Symbol" not in header or "Target Percent" not in header:
+        return {}
+    sym_idx = header.index("Symbol")
+    target_idx = header.index("Target Percent")
+
+    targets: dict[str, float] = {}
+    for row in rows[1:]:
+        if max(sym_idx, target_idx) >= len(row):
+            continue
+        sym = row[sym_idx].strip().upper()
+        pct = _parse_sheet_percent(row[target_idx])
+        if sym and pct is not None and sym not in targets:
+            targets[sym] = pct
+    return targets
 
 
 def _format_date(raw: Any) -> str:
@@ -456,6 +519,7 @@ def _position_row(
     fetched_navs: Mapping[str, float],
     descriptions: Mapping[str, str],
     nav_types: Mapping[str, str],
+    existing_targets: Mapping[str, float],
 ) -> list[CellValue]:
     instrument = position.get("instrument") or {}
     symbol = str(instrument.get("symbol") or "")
@@ -488,6 +552,7 @@ def _position_row(
         description=sec_desc,
         nav_type=nav_types.get(sym_upper, ""),
     )
+    target_pct: float | str = existing_targets.get(sym_upper, "")
 
     return [
         "",  # Filled with =INDEX/MATCH lookup into Accounts once row index is known.
@@ -504,6 +569,8 @@ def _position_row(
         div_pct,
         nav,
         "",  # Filled with =(Price-NAV)/NAV formula once row index is known.
+        "",  # Filled with portfolio Market Value % formula once row index is known.
+        target_pct,
     ]
 
 
@@ -520,6 +587,8 @@ def build_snapshot(
     fetched_navs: Mapping[str, float] | None = None,
     descriptions: Mapping[str, str] | None = None,
     nav_types: Mapping[str, str] | None = None,
+    existing_targets: Mapping[str, float] | None = None,
+    symbol_tab_ids: Mapping[str, int] | None = None,
 ) -> PortfolioSnapshot:
     """Convert raw Schwab account payloads into Accounts and Combined tables.
 
@@ -537,6 +606,10 @@ def build_snapshot(
         fetched_navs: Optional mapping of uppercase symbol to freshly fetched NAV.
         descriptions: Optional mapping of symbol to security description.
         nav_types: Optional mapping of uppercase symbol to ``CEF`` or ``BDC``.
+        existing_targets: Optional prior ``symbol -> target_pct`` decimals
+            preserved from ``Combined``.
+        symbol_tab_ids: Optional mapping of uppercase symbol to Google Sheet
+            ``sheetId`` (gid) so symbols render as clickable links to their tabs.
 
     Returns:
         Portfolio snapshot containing headered Accounts and Combined rows.
@@ -549,6 +622,7 @@ def build_snapshot(
     fetched_nav_lookup = fetched_navs or {}
     desc_lookup = descriptions or {}
     nav_type_lookup = nav_types or {}
+    target_lookup = existing_targets or {}
     account_data: list[list[CellValue]] = []
     combined_data: list[list[CellValue]] = []
 
@@ -576,6 +650,7 @@ def build_snapshot(
                     fetched_nav_lookup,
                     desc_lookup,
                     nav_type_lookup,
+                    target_lookup,
                 )
             )
 
@@ -587,7 +662,7 @@ def build_snapshot(
     for row in combined_data:
         by_account_label.setdefault(str(row[1]), []).append(list(row))
 
-    used_titles: set[str] = {"Accounts", "Combined"}
+    used_titles: set[str] = {"Candidates", "Accounts", "Combined"}
     account_tabs: dict[str, list[list[CellValue]]] = {}
     for acct_row in account_data:
         label = str(acct_row[0])
@@ -596,11 +671,15 @@ def build_snapshot(
         if not tab_rows:
             continue
         tab_title = _unique_tab_title(acct_name or label, used_titles)
-        _fill_combined_formulas(tab_rows)
+        _fill_combined_formulas(
+            tab_rows, symbol_tab_ids=symbol_tab_ids, is_account_tab=True
+        )
         account_tabs[tab_title] = [list(COMBINED_HEADERS), *tab_rows]
 
     # Fill live formulas on Combined now that row numbers are finalized.
-    _fill_combined_formulas(combined_data)
+    _fill_combined_formulas(
+        combined_data, symbol_tab_ids=symbol_tab_ids, is_account_tab=False
+    )
 
     return PortfolioSnapshot(
         combined_rows=[list(COMBINED_HEADERS), *combined_data],

@@ -15,6 +15,91 @@ from google.oauth2 import service_account
 SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
 SHEETS_API_BASE = "https://sheets.googleapis.com/v4/spreadsheets"
 
+PREFIX_TABS_ORDER: tuple[str, ...] = ("Candidates", "Combined")
+CONFIG_TABS_ORDER: tuple[str, ...] = (
+    "Economic Data",
+    "Universe",
+    "Terms",
+    "BDC Overrides",
+)
+SUFFIX_TABS_ORDER: tuple[str, ...] = ("Accounts",)
+
+
+def compute_tab_order(
+    existing_titles: Sequence[str],
+    *,
+    prefix_tabs: Sequence[str] = PREFIX_TABS_ORDER,
+    account_tabs: Sequence[str] = (),
+    config_tabs: Sequence[str] = CONFIG_TABS_ORDER,
+    suffix_tabs: Sequence[str] = SUFFIX_TABS_ORDER,
+) -> list[str]:
+    """Compute canonical workbook tab order.
+
+    Order: ``prefix_tabs`` -> ``account_tabs`` -> ``config_tabs`` ->
+    all remaining detail tabs sorted alphabetically (case-insensitive) ->
+    ``suffix_tabs``.
+
+    Args:
+        existing_titles: Current tab titles present in the spreadsheet.
+        prefix_tabs: Leading fixed tabs (e.g. Candidates, Combined).
+        account_tabs: Per-account portfolio tabs in desired order.
+        config_tabs: Shared macro/config tabs placed right after account tabs.
+        suffix_tabs: Trailing tabs placed at the very end (e.g. Accounts).
+
+    Returns:
+        Full ordered list containing every title in ``existing_titles`` once.
+    """
+    existing_set = set(existing_titles)
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for group in (prefix_tabs, account_tabs, config_tabs):
+        for title in group:
+            if title in existing_set and title not in seen:
+                ordered.append(title)
+                seen.add(title)
+    suffix_set = set(suffix_tabs)
+    remaining = sorted(
+        (t for t in existing_titles if t not in seen and t not in suffix_set),
+        key=lambda t: t.upper(),
+    )
+    ordered.extend(remaining)
+    for title in suffix_tabs:
+        if title in existing_set and title not in seen:
+            ordered.append(title)
+            seen.add(title)
+    return ordered
+
+
+def link_symbol_column(
+    rows: Sequence[Sequence[str | int | float]],
+    tab_ids: Mapping[str, int],
+    *,
+    col_idx: int = 0,
+) -> list[list[str | int | float]]:
+    """Convert symbol cells in ``col_idx`` into ``=HYPERLINK`` formulas to detail tabs.
+
+    Args:
+        rows: Full table rows including header row at index 0.
+        tab_ids: Mapping of tab title (uppercase symbol) to Google Sheet ``sheetId``.
+        col_idx: Zero-based column index containing ticker symbols.
+
+    Returns:
+        Copy of rows with matching data-row symbol cells wrapped in ``=HYPERLINK``.
+    """
+    if not rows:
+        return []
+    upper_ids = {k.upper(): v for k, v in tab_ids.items()}
+    out: list[list[str | int | float]] = [list(rows[0])]
+    for row in rows[1:]:
+        new_row = list(row)
+        if col_idx < len(new_row):
+            raw = str(new_row[col_idx]).strip()
+            sym = raw.upper()
+            if sym and sym in upper_ids:
+                new_row[col_idx] = f'=HYPERLINK("#gid={upper_ids[sym]}","{raw}")'
+        out.append(new_row)
+    return out
+
 
 class SheetsError(RuntimeError):
     """Raised when Google Sheets authentication or API calls fail."""
@@ -80,7 +165,12 @@ class SheetsClient:
         resp = self._session.get(
             self._base_url,
             headers=self._headers,
-            params={"fields": "spreadsheetId,sheets(properties(sheetId,title))"},
+            params={
+                "fields": (
+                    "spreadsheetId,"
+                    "sheets(properties(sheetId,title,gridProperties(columnCount)))"
+                )
+            },
             timeout=30,
         )
         if not resp.ok:
@@ -88,6 +178,141 @@ class SheetsClient:
                 f"Failed to read spreadsheet metadata (HTTP {resp.status_code})."
             )
         return dict(resp.json())
+
+    def format_detail_tabs(self, titles: Sequence[str]) -> None:
+        """Apply standard 4-column detail-tab layout to newly created tabs.
+
+        Deletes columns E–Z, freezes row 1, adds a top-row filter across A–D,
+        and centers the Value (C) and Source (D) columns in a single batch call.
+
+        Args:
+            titles: Tab titles to format.
+        """
+        if not titles:
+            return
+        meta = self._get_metadata()
+        info_by_title = {
+            str(s["properties"]["title"]): (
+                int(s["properties"]["sheetId"]),
+                int(s["properties"].get("gridProperties", {}).get("columnCount", 26)),
+            )
+            for s in meta.get("sheets", [])
+        }
+        reqs: list[dict[str, Any]] = []
+        for title in titles:
+            info = info_by_title.get(title)
+            if info is None:
+                continue
+            sid, col_count = info
+            if col_count > 4:
+                reqs.append(
+                    {
+                        "deleteDimension": {
+                            "range": {
+                                "sheetId": sid,
+                                "dimension": "COLUMNS",
+                                "startIndex": 4,
+                                "endIndex": col_count,
+                            }
+                        }
+                    }
+                )
+            reqs.extend(
+                [
+                    {
+                        "updateSheetProperties": {
+                            "properties": {
+                                "sheetId": sid,
+                                "gridProperties": {"frozenRowCount": 1},
+                            },
+                            "fields": "gridProperties.frozenRowCount",
+                        }
+                    },
+                    {
+                        "setBasicFilter": {
+                            "filter": {
+                                "range": {
+                                    "sheetId": sid,
+                                    "startRowIndex": 0,
+                                    "startColumnIndex": 0,
+                                    "endColumnIndex": 4,
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "repeatCell": {
+                            "range": {
+                                "sheetId": sid,
+                                "startRowIndex": 0,
+                                "startColumnIndex": 2,
+                                "endColumnIndex": 4,
+                            },
+                            "cell": {
+                                "userEnteredFormat": {"horizontalAlignment": "CENTER"}
+                            },
+                            "fields": "userEnteredFormat.horizontalAlignment",
+                        }
+                    },
+                ]
+            )
+        if not reqs:
+            return
+        resp = self._write_with_retry(
+            "POST",
+            f"{self._base_url}:batchUpdate",
+            json_body={"requests": reqs},
+        )
+        if not resp.ok:
+            raise SheetsError(
+                f"Failed to format detail tabs (HTTP {resp.status_code})."
+            )
+
+    def batch_replace_tab_values(
+        self,
+        tab_rows: Mapping[str, Sequence[Sequence[str | int | float]]],
+        *,
+        value_input_option: str = "USER_ENTERED",
+    ) -> int:
+        """Clear and replace values across multiple tabs in two batch API calls.
+
+        Args:
+            tab_rows: Mapping of ``tab_title -> rows``.
+            value_input_option: Google Sheets input option (``RAW`` or
+                ``USER_ENTERED``).
+
+        Returns:
+            Total cells updated across all tabs.
+
+        Raises:
+            SheetsError: If batch clear or batch update fails.
+        """
+        if not tab_rows:
+            return 0
+        ranges = [f"'{title}'" for title in tab_rows]
+        clear_resp = self._write_with_retry(
+            "POST",
+            f"{self._base_url}/values:batchClear",
+            json_body={"ranges": ranges},
+        )
+        if not clear_resp.ok:
+            raise SheetsError(
+                f"Failed to batch-clear tabs (HTTP {clear_resp.status_code})."
+            )
+        data = [
+            {"range": f"'{title}'!A1", "values": [list(r) for r in rows]}
+            for title, rows in tab_rows.items()
+        ]
+        write_resp = self._write_with_retry(
+            "POST",
+            f"{self._base_url}/values:batchUpdate",
+            json_body={"valueInputOption": value_input_option, "data": data},
+        )
+        if not write_resp.ok:
+            raise SheetsError(
+                f"Failed to batch-write tabs (HTTP {write_resp.status_code})."
+            )
+        return int(write_resp.json().get("totalUpdatedCells", 0))
 
     def _tab_is_empty(self, title: str) -> bool:
         encoded = quote(f"'{title}'!A1:Z20", safe="")
@@ -289,6 +514,167 @@ class SheetsClient:
                 f"(HTTP {resp.status_code})."
             )
         return created
+
+    def get_tab_ids(self) -> dict[str, int]:
+        """Return a mapping of ``tab_title -> sheetId`` for all tabs."""
+        meta = self._get_metadata()
+        return {
+            str(sheet["properties"]["title"]): int(sheet["properties"]["sheetId"])
+            for sheet in meta.get("sheets", [])
+        }
+
+    def organize_tabs(
+        self,
+        *,
+        account_tabs: Sequence[str] = (),
+        prefix_tabs: Sequence[str] = PREFIX_TABS_ORDER,
+        config_tabs: Sequence[str] = CONFIG_TABS_ORDER,
+        suffix_tabs: Sequence[str] = SUFFIX_TABS_ORDER,
+    ) -> list[str]:
+        """Reorder workbook tabs into canonical layout with A–Z detail tabs.
+
+        Args:
+            account_tabs: Ordered per-account portfolio tab titles.
+            prefix_tabs: Leading fixed tabs.
+            config_tabs: Shared config/data tabs placed right after account tabs.
+            suffix_tabs: Trailing tabs placed at the very end.
+
+        Returns:
+            Final ordered list of tab titles.
+
+        Raises:
+            SheetsError: If the batch reorder request fails.
+        """
+        meta = self._get_metadata()
+        sheets = meta.get("sheets", [])
+        current_titles = [str(s["properties"]["title"]) for s in sheets]
+        id_by_title = {
+            str(s["properties"]["title"]): int(s["properties"]["sheetId"])
+            for s in sheets
+        }
+        desired = compute_tab_order(
+            current_titles,
+            prefix_tabs=prefix_tabs,
+            account_tabs=account_tabs,
+            config_tabs=config_tabs,
+            suffix_tabs=suffix_tabs,
+        )
+        if desired == current_titles:
+            return desired
+
+        reqs = [
+            {
+                "updateSheetProperties": {
+                    "properties": {"sheetId": id_by_title[title], "index": idx},
+                    "fields": "index",
+                }
+            }
+            for idx, title in enumerate(desired)
+        ]
+        resp = self._write_with_retry(
+            "POST",
+            f"{self._base_url}:batchUpdate",
+            json_body={"requests": reqs},
+        )
+        if not resp.ok:
+            raise SheetsError(f"Failed to reorder tabs (HTTP {resp.status_code}).")
+        return desired
+
+    def link_tab_symbols(
+        self,
+        title: str,
+        tab_ids: Mapping[str, int],
+        *,
+        col_idx: int = 0,
+    ) -> int:
+        """Rewrite only the symbol column of ``title`` with ``=HYPERLINK`` formulas.
+
+        Leaves header row and all other columns completely untouched.
+
+        Args:
+            title: Target tab title (e.g. ``Terms``, ``Universe``, ``BDC Overrides``).
+            tab_ids: Mapping of tab title to ``sheetId``.
+            col_idx: Zero-based symbol column index (default ``0`` = column A).
+
+        Returns:
+            Number of symbol cells written.
+        """
+        if title not in tab_ids:
+            return 0
+        rows = self.read_tab_values(title)
+        if len(rows) < 2:
+            return 0
+        linked = link_symbol_column(rows, tab_ids, col_idx=col_idx)
+        col_letter = chr(ord("A") + col_idx)
+        col_values = [
+            [row[col_idx] if col_idx < len(row) else ""] for row in linked[1:]
+        ]
+        cell_range = quote(
+            f"'{title}'!{col_letter}2:{col_letter}{len(linked)}", safe=""
+        )
+        resp = self._write_with_retry(
+            "PUT",
+            f"{self._base_url}/values/{cell_range}",
+            params={"valueInputOption": "USER_ENTERED"},
+            json_body={"majorDimension": "ROWS", "values": col_values},
+        )
+        if not resp.ok:
+            raise SheetsError(
+                f"Failed to link symbols on '{title}' (HTTP {resp.status_code})."
+            )
+        return int(resp.json().get("updatedCells", 0))
+
+    def format_percent_columns(
+        self,
+        title: str,
+        start_col: int,
+        end_col: int,
+    ) -> None:
+        """Apply ``0.0%`` number format to data rows of a column span.
+
+        Touches only ``userEnteredFormat.numberFormat`` on rows 2+ so headers,
+        colors, borders, and other columns stay intact.
+
+        Args:
+            title: Target tab title.
+            start_col: Zero-based inclusive start column index.
+            end_col: Zero-based exclusive end column index.
+        """
+        sheet_id = self.get_tab_ids().get(title)
+        if sheet_id is None:
+            return
+        resp = self._write_with_retry(
+            "POST",
+            f"{self._base_url}:batchUpdate",
+            json_body={
+                "requests": [
+                    {
+                        "repeatCell": {
+                            "range": {
+                                "sheetId": sheet_id,
+                                "startRowIndex": 1,
+                                "startColumnIndex": start_col,
+                                "endColumnIndex": end_col,
+                            },
+                            "cell": {
+                                "userEnteredFormat": {
+                                    "numberFormat": {
+                                        "type": "PERCENT",
+                                        "pattern": "0.0%",
+                                    }
+                                }
+                            },
+                            "fields": "userEnteredFormat.numberFormat",
+                        }
+                    }
+                ]
+            },
+        )
+        if not resp.ok:
+            raise SheetsError(
+                f"Failed to format percent columns on '{title}' "
+                f"(HTTP {resp.status_code})."
+            )
 
     def hide_column(self, title: str, column_index: int) -> None:
         """Hide a single zero-indexed column without altering cell formatting.

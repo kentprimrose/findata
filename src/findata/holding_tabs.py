@@ -345,7 +345,7 @@ def _rubric_rows_for_type(
             )
         return rows
 
-    if sec_type in ("PFD", "Note"):
+    if sec_type in ("PFD", "Preferred", "Note"):
         rows.append(_metric_row("Technicals", "14-Day RSI", sym_metrics, rsi_val))
         for metric in _FIXED_INCOME_METRICS:
             rows.append(
@@ -354,6 +354,115 @@ def _rubric_rows_for_type(
         return rows
 
     rows.append(_metric_row("Technicals", "14-Day RSI", sym_metrics, rsi_val))
+    return rows
+
+
+def build_candidate_detail_rows(
+    sym: str,
+    *,
+    sec_type: str,
+    sleeve: str,
+    desc: str,
+    fundamental: Mapping[str, Any],
+    nav_val: float | None,
+    nav_type: str,
+    rsi_val: float | None,
+    sym_metrics: Mapping[str, tuple[CellValue, str]],
+    signal: str = "",
+    score: int | None = None,
+) -> list[list[CellValue]]:
+    """Build a type-scoped detail tab for an unheld candidate symbol.
+
+    Uses the same ``Rubric | Metric | Value | Source`` layout as holding tabs
+    without position-specific rows (Quantity, Cost Basis, Accounts).
+    """
+    raw_freq = fundamental.get("divFreq")
+    div_period = (
+        DIVIDEND_FREQ_LABELS.get(int(raw_freq), "NA")
+        if isinstance(raw_freq, (int, float))
+        and not isinstance(raw_freq, bool)
+        and int(raw_freq) > 0
+        else "NA"
+    )
+    raw_yield = fundamental.get("divYield")
+    div_yield: CellValue = (
+        round(float(raw_yield) / 100.0, 6)
+        if isinstance(raw_yield, (int, float))
+        and not isinstance(raw_yield, bool)
+        and float(raw_yield) > 0
+        else "NA"
+    )
+    nav_cell: CellValue = nav_val if nav_val is not None else "NA"
+    nav_source = (
+        "Yahoo X<SYM>X"
+        if nav_type == "CEF"
+        else ("SEC EDGAR" if nav_type == "BDC" else "NA")
+    )
+
+    rows: list[list[CellValue]] = [
+        list(HOLDING_TAB_HEADERS),
+        ["Overview", "Symbol", sym, "Universe"],
+        ["Overview", "Type", sec_type or "NA", "Universe"],
+        ["Overview", "Sleeve", sleeve or "NA", "Universe"],
+        ["Overview", "Description", desc or "NA", "Schwab" if desc else "NA"],
+        ["Overview", "Held", "No", "Schwab"],
+        ["Overview", "Screen Signal", signal or "NA", "Screener"],
+        [
+            "Overview",
+            "Screen Score",
+            score if score is not None else "NA",
+            "Screener",
+        ],
+        [
+            "Overview",
+            "Price",
+            '=IFERROR(GOOGLEFINANCE(C2,"price"),"NA")',
+            "Google Finance",
+        ],
+        [
+            "Overview",
+            "Dividend Period",
+            div_period,
+            "Schwab" if div_period != "NA" else "NA",
+        ],
+        [
+            "Overview",
+            "Ex-Dividend Date",
+            _fmt_date(fundamental.get("nextDivExDate") or fundamental.get("divExDate")),
+            "Schwab"
+            if (fundamental.get("nextDivExDate") or fundamental.get("divExDate"))
+            else "NA",
+        ],
+        [
+            "Overview",
+            "Dividend Date",
+            _fmt_date(
+                fundamental.get("nextDivPayDate") or fundamental.get("divPayDate")
+            ),
+            "Schwab"
+            if (fundamental.get("nextDivPayDate") or fundamental.get("divPayDate"))
+            else "NA",
+        ],
+        [
+            "Overview",
+            "Dividend Yield",
+            div_yield,
+            "Schwab" if div_yield != "NA" else "NA",
+        ],
+    ]
+    if sec_type in ("BDC", "CEF"):
+        rows.append(
+            ["Overview", "NAV", nav_cell, nav_source if nav_cell != "NA" else "NA"]
+        )
+        rows.append(
+            [
+                "Overview",
+                "Premium/Discount",
+                '=IF(AND(ISNUMBER(C9),ISNUMBER(C14),C14>0),(C9-C14)/C14,"NA")',
+                "Formula",
+            ]
+        )
+    rows.extend(_rubric_rows_for_type(sec_type, fundamental, sym_metrics, rsi_val))
     return rows
 
 

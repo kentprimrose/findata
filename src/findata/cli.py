@@ -45,6 +45,7 @@ from findata.holdings import (
     extract_account_names,
     extract_existing_navs,
     extract_existing_positions,
+    extract_existing_target_percents,
     positions_needing_cost_basis,
 )
 from findata.nav import DEFAULT_SEC_USER_AGENT, fetch_navs_with_sources
@@ -58,7 +59,10 @@ from findata.schwab import (
     fetch_trade_history,
     load_schwab_config,
 )
-from findata.screener import compute_bdc_sector_averages
+from findata.screener import (
+    CANDIDATES_TAB_NAME,
+    compute_bdc_sector_averages,
+)
 from findata.screener import main as screen_main
 from findata.sec_ai import fetch_ai_bdc_metrics
 from findata.sec_bdc import (
@@ -76,6 +80,7 @@ from findata.technicals import (
     compute_sentiment_proxy,
     fetch_move_index,
 )
+from findata.universe import UNIVERSE_TAB_NAME
 
 DEFAULT_SCHWAB_CONFIG = "~/.config/findata/schwab.json"
 DEFAULT_GOOGLE_KEY = "~/.config/findata/google-sa.json"
@@ -594,24 +599,31 @@ def run(args: argparse.Namespace) -> int:
         key_path=Path(args.google_key),
     )
     if not args.dry_run:
-        log(f"Ensuring tabs ({ACCOUNTS_TAB}, {COMBINED_TAB})...")
+        log(f"Ensuring tabs ({CANDIDATES_TAB_NAME}, {COMBINED_TAB}, {ACCOUNTS_TAB})...")
         sheets.ensure_tabs(
-            (ACCOUNTS_TAB, COMBINED_TAB),
+            (CANDIDATES_TAB_NAME, COMBINED_TAB),
             renames={LEGACY_HOLDINGS_TAB: COMBINED_TAB},
             reorder=True,
         )
+        sheets.ensure_tabs([ACCOUNTS_TAB])
 
     log(f"Reading existing {ACCOUNTS_TAB} and {COMBINED_TAB} tabs...")
     account_names = extract_account_names(sheets.read_tab_values(ACCOUNTS_TAB))
     existing_combined_rows = sheets.read_tab_values(COMBINED_TAB)
     existing_positions = extract_existing_positions(existing_combined_rows)
     existing_navs = extract_existing_navs(existing_combined_rows)
+    existing_targets = extract_existing_target_percents(existing_combined_rows)
     symbols = {
         str((pos.get("instrument") or {}).get("symbol") or "").strip().upper()
         for entry in accounts
         for pos in (entry.get("securitiesAccount") or {}).get("positions") or []
         if (pos.get("instrument") or {}).get("symbol")
     }
+    symbol_tab_ids: dict[str, int] = {}
+    if not args.dry_run and symbols:
+        sheets.ensure_tabs(sorted(symbols))
+        all_tab_ids = sheets.get_tab_ids()
+        symbol_tab_ids = {s: all_tab_ids[s] for s in symbols if s in all_tab_ids}
     log(f"Fetching Schwab quotes & fundamentals for {len(symbols)} symbols...")
     fundamentals, descriptions, prices = fetch_quote_snapshot(config, symbols)
     _fill_missing_dividends_from_history(
@@ -652,6 +664,8 @@ def run(args: argparse.Namespace) -> int:
         fetched_navs=fetched_navs,
         descriptions=descriptions,
         nav_types=nav_types,
+        existing_targets=existing_targets,
+        symbol_tab_ids=symbol_tab_ids,
     )
 
     if args.dry_run:
@@ -672,6 +686,7 @@ def run(args: argparse.Namespace) -> int:
         COMBINED_TAB, snapshot.combined_rows, value_input_option="USER_ENTERED"
     )
     sheets.hide_column(COMBINED_TAB, 1)
+    sheets.format_percent_columns(COMBINED_TAB, 14, 16)
 
     created_tabs = sheets.ensure_account_tabs_from_template(
         COMBINED_TAB, list(snapshot.account_tabs), start_index=2
@@ -683,6 +698,7 @@ def run(args: argparse.Namespace) -> int:
         sheets.replace_tab_values(
             tab_title, tab_rows, value_input_option="USER_ENTERED"
         )
+        sheets.format_percent_columns(tab_title, 14, 16)
 
     macro_metrics = _collect_macro_metrics(
         config, Path(args.fred_key), args.verbose, log
@@ -742,6 +758,12 @@ def run(args: argparse.Namespace) -> int:
     for sym, tab_rows in holding_tabs.items():
         log(f"Writing holding tab {sym} ({len(tab_rows)} rows)...")
         sheets.replace_tab_values(sym, tab_rows, value_input_option="USER_ENTERED")
+
+    final_tab_ids = sheets.get_tab_ids()
+    for cfg_tab in (UNIVERSE_TAB_NAME, TERMS_TAB_NAME, BDC_OVERRIDES_TAB_NAME):
+        sheets.link_tab_symbols(cfg_tab, final_tab_ids)
+    log("Organizing workbook tab order (config tabs + A–Z detail tabs)...")
+    sheets.organize_tabs(account_tabs=list(snapshot.account_tabs))
 
     print(
         f"Loaded {snapshot.account_count} accounts ({accounts_cells} cells), "

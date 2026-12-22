@@ -11,6 +11,7 @@ from findata.holdings import (
     extract_account_names,
     extract_existing_navs,
     extract_existing_positions,
+    extract_existing_target_percents,
     mask_account_number,
     positions_needing_cost_basis,
 )
@@ -124,6 +125,8 @@ def test_build_snapshot_uses_account_names_cost_basis_and_formula() -> None:
             }
         },
         existing_navs={("****8888", "VTI"): 195.0},
+        existing_targets={"VTI": 0.12},
+        symbol_tab_ids={"VTI": 424242},
     )
 
     assert snapshot.account_count == 2
@@ -138,7 +141,7 @@ def test_build_snapshot_uses_account_names_cost_basis_and_formula() -> None:
     assert snapshot.combined_rows[1] == [
         '=IFERROR(INDEX(Accounts!$C$2:$C,MATCH(B2,Accounts!$A$2:$A,0)),"")',
         "****8888",
-        "VTI",
+        '=HYPERLINK("#gid=424242","VTI")',
         "ETF",
         10.0,
         '=IFERROR(GOOGLEFINANCE(C2,"price"),"")',
@@ -150,7 +153,26 @@ def test_build_snapshot_uses_account_names_cost_basis_and_formula() -> None:
         0.0135,
         195.0,
         '=IF(AND(ISNUMBER(F2),ISNUMBER(M2),M2>0),(F2-M2)/M2,"")',
+        "=IFERROR(SUMIF(Combined!$C$2:$C,C2,Combined!$G$2:$G)/SUM(Combined!$G$2:$G),0)",
+        0.12,
     ]
+    acct_row = snapshot.account_tabs["Taxable Margin"][1]
+    assert acct_row[2] == '=HYPERLINK("#gid=424242","VTI")'
+    assert acct_row[14] == (
+        "=IFERROR(SUMIF(Combined!$C$2:$C,C2,Combined!$G$2:$G)/SUM(Combined!$G$2:$G),0)"
+    )
+    assert "Combined!$P$2:$P" in str(acct_row[15])
+
+
+def test_extract_existing_target_percents_parses_pct_and_decimal() -> None:
+    """Preserves user-entered Target Percent values from Combined."""
+    rows = [
+        ["Account Name", "Symbol", "Target\nPercent"],
+        ["Roth IRA", "BXSL", "8.5%"],
+        ["Roth IRA", "SGOV", "0.25"],
+        ["Roth IRA", "ANT", ""],
+    ]
+    assert extract_existing_target_percents(rows) == {"BXSL": 0.085, "SGOV": 0.25}
 
 
 def test_classify_security_type() -> None:

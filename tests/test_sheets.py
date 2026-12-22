@@ -6,7 +6,7 @@ from typing import Any, cast
 
 import requests
 
-from findata.sheets import SheetsClient
+from findata.sheets import SheetsClient, compute_tab_order, link_symbol_column
 
 
 class _FakeResponse:
@@ -144,6 +144,56 @@ def test_hide_column_sets_hidden_by_user() -> None:
             }
         }
     ]
+
+
+def test_compute_tab_order_places_config_tabs_and_sorts_detail_tabs() -> None:
+    """Prefix -> Account tabs -> Economic/Universe/Terms/BDC Overrides -> A-Z detail."""
+    existing = [
+        "XFLT",
+        "Accounts",
+        "Terms",
+        "ADAMG",
+        "Candidates",
+        "Trad IRA Lisa",
+        "BDC Overrides",
+        "Combined",
+        "Roth IRA Kent",
+        "Universe",
+        "Economic Data",
+        "BBN",
+    ]
+    ordered = compute_tab_order(
+        existing,
+        account_tabs=["Roth IRA Kent", "Trad IRA Lisa"],
+    )
+    assert ordered == [
+        "Candidates",
+        "Combined",
+        "Roth IRA Kent",
+        "Trad IRA Lisa",
+        "Economic Data",
+        "Universe",
+        "Terms",
+        "BDC Overrides",
+        "ADAMG",
+        "BBN",
+        "XFLT",
+        "Accounts",
+    ]
+
+
+def test_link_symbol_column_wraps_matching_symbols_in_hyperlinks() -> None:
+    """Data-row symbols with detail tabs become HYPERLINK formulas; header stays."""
+    rows = [
+        ["Symbol", "Par", "Coupon %"],
+        ["ADAMG", "25.0", "9.125"],
+        ["UNKNOWN", "25.0", "7.0"],
+    ]
+    linked = link_symbol_column(rows, {"ADAMG": 1121578016})
+    assert linked[0] == ["Symbol", "Par", "Coupon %"]
+    assert linked[1][0] == '=HYPERLINK("#gid=1121578016","ADAMG")'
+    assert linked[1][1:] == ["25.0", "9.125"]
+    assert linked[2][0] == "UNKNOWN"
 
 
 def test_ensure_account_tabs_from_template_duplicates_missing_only() -> None:

@@ -34,10 +34,11 @@ from findata.history import (
 )
 from findata.holding_tabs import (
     ECONOMIC_TAB_NAME,
+    build_candidate_detail_rows,
     build_economic_data_rows,
     quarterly_div_per_share,
 )
-from findata.holdings import CellValue
+from findata.holdings import CellValue, extract_account_names, sanitize_sheet_title
 from findata.nav import DEFAULT_SEC_USER_AGENT, fetch_navs_with_sources
 from findata.schwab import (
     SchwabConfig,
@@ -49,6 +50,7 @@ from findata.schwab import (
 )
 from findata.sec_ai import fetch_ai_bdc_metrics
 from findata.sec_bdc import (
+    BDC_OVERRIDES_TAB_NAME,
     DEFAULT_SEC_CACHE_DB,
     derive_bdc_tier_and_target,
     fetch_sec_credit_metrics,
@@ -711,20 +713,28 @@ def format_stage2_notes(
 
 def build_candidates_rows(
     results: Sequence[CandidateResult],
+    *,
+    symbol_tab_ids: Mapping[str, int] | None = None,
 ) -> list[list[CellValue]]:
     """Sort scored candidates by signal priority & score and render sheet rows."""
+    tab_ids = symbol_tab_ids or {}
     ranked = sorted(
         results,
         key=lambda r: (_SIGNAL_PRIORITY.get(r.signal, 9), -r.score, r.symbol),
     )
     rows: list[list[CellValue]] = [list(CANDIDATES_HEADERS)]
     for rank, item in enumerate(ranked, start=1):
+        sym_cell: CellValue = (
+            f'=HYPERLINK("#gid={tab_ids[item.symbol]}","{item.symbol}")'
+            if item.symbol in tab_ids
+            else item.symbol
+        )
         rows.append(
             [
                 rank,
                 item.signal,
                 item.score,
-                item.symbol,
+                sym_cell,
                 "Yes" if item.held else "No",
                 item.sec_type,
                 item.sleeve,
@@ -1125,6 +1135,25 @@ def _collect_stage1_metrics(
     return symbol_metrics, current_yields
 
 
+def _account_tabs_from_sheet(
+    sheets: SheetsClient,
+    existing_tab_ids: Mapping[str, int],
+) -> list[str]:
+    if "Accounts" not in existing_tab_ids:
+        return []
+    acct_rows = sheets.read_tab_values("Accounts")
+    names = extract_account_names(acct_rows)
+    titles: list[str] = []
+    for row in acct_rows[1:]:
+        if not row:
+            continue
+        acct_label = row[0].strip()
+        cand = sanitize_sheet_title(names.get(acct_label, "") or acct_label)
+        if cand in existing_tab_ids and cand not in titles:
+            titles.append(cand)
+    return titles
+
+
 def run_screen(args: argparse.Namespace) -> int:
     """Execute the two-stage candidate screening workflow."""
     log = (lambda msg: print(msg, flush=True)) if args.verbose else (lambda _: None)
@@ -1154,7 +1183,7 @@ def run_screen(args: argparse.Namespace) -> int:
 
     sec_ua = os.environ.get("FINDATA_SEC_USER_AGENT", DEFAULT_SEC_USER_AGENT)
     log("Fetching NAVs for Universe CEFs (Yahoo X<SYM>X) and BDCs (SEC EDGAR)...")
-    navs, _ = fetch_navs_with_sources(
+    navs, nav_types = fetch_navs_with_sources(
         symbols,
         descriptions,
         sec_user_agent=sec_ua,
@@ -1228,7 +1257,6 @@ def run_screen(args: argparse.Namespace) -> int:
             single_b_yield=single_b,
         )
 
-    candidate_rows = build_candidates_rows(results)
     buy_count = sum(1 for r in results if r.signal == "BUY TRIGGER" and not r.held)
     swap_count = sum(1 for r in results if r.signal == "SWAP / TRIM")
 
@@ -1239,7 +1267,40 @@ def run_screen(args: argparse.Namespace) -> int:
         )
         return 0
 
-    sheets.ensure_tabs([CANDIDATES_TAB_NAME, ECONOMIC_TAB_NAME])
+    existing_tab_ids = sheets.get_tab_ids()
+    sheets.ensure_tabs([CANDIDATES_TAB_NAME], reorder=True)
+    sheets.ensure_tabs([ECONOMIC_TAB_NAME, *sorted(symbols)])
+    tab_ids = sheets.get_tab_ids()
+    newly_created = [s for s in sorted(symbols) if s not in existing_tab_ids]
+    if newly_created:
+        log(f"Formatting {len(newly_created)} newly created candidate detail tabs...")
+        sheets.format_detail_tabs(newly_created)
+
+    results_by_sym = {r.symbol: r for r in results}
+    unheld_detail_tabs = {
+        e.symbol: build_candidate_detail_rows(
+            e.symbol,
+            sec_type=e.sec_type,
+            sleeve=e.sleeve,
+            desc=descriptions.get(e.symbol, ""),
+            fundamental=fundamentals.get(e.symbol, {}),
+            nav_val=navs.get(e.symbol),
+            nav_type=nav_types.get(e.symbol, ""),
+            rsi_val=rsi_by_symbol.get(e.symbol),
+            sym_metrics=symbol_metrics.get(e.symbol, {}),
+            signal=results_by_sym[e.symbol].signal,
+            score=results_by_sym[e.symbol].score,
+        )
+        for e in entries
+        if e.symbol not in held_symbols
+    }
+    if unheld_detail_tabs:
+        log(f"Batch-writing {len(unheld_detail_tabs)} unheld candidate detail tabs...")
+        sheets.batch_replace_tab_values(
+            unheld_detail_tabs, value_input_option="USER_ENTERED"
+        )
+
+    candidate_rows = build_candidates_rows(results, symbol_tab_ids=tab_ids)
     log(f"Writing {CANDIDATES_TAB_NAME} tab ({len(candidate_rows)} rows)...")
     cand_cells = sheets.replace_tab_values(
         CANDIDATES_TAB_NAME, candidate_rows, value_input_option="USER_ENTERED"
@@ -1250,11 +1311,18 @@ def run_screen(args: argparse.Namespace) -> int:
         ECONOMIC_TAB_NAME, econ_rows, value_input_option="USER_ENTERED"
     )
 
+    for cfg_tab in (UNIVERSE_TAB_NAME, TERMS_TAB_NAME, BDC_OVERRIDES_TAB_NAME):
+        sheets.link_tab_symbols(cfg_tab, tab_ids)
+    acct_tabs = _account_tabs_from_sheet(sheets, tab_ids)
+    log("Organizing workbook tab order (config tabs + A–Z detail tabs)...")
+    sheets.organize_tabs(account_tabs=acct_tabs)
+
     print(
         f"Screened {len(results)} Universe securities ({cand_cells} cells written to "
-        f"{CANDIDATES_TAB_NAME}; {buy_count} unheld BUY TRIGGERs, "
-        f"{swap_count} SWAP/TRIM flags, {len(deep_bdcs) + len(deep_cefs)} Stage 2 "
-        f"deep-dives) and updated {ECONOMIC_TAB_NAME}."
+        f"{CANDIDATES_TAB_NAME}; {len(unheld_detail_tabs)} unheld detail tabs updated; "
+        f"{buy_count} unheld BUY TRIGGERs, {swap_count} SWAP/TRIM flags, "
+        f"{len(deep_bdcs) + len(deep_cefs)} Stage 2 deep-dives) and updated "
+        f"{ECONOMIC_TAB_NAME}."
     )
     return 0
 

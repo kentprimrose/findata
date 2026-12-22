@@ -8,7 +8,7 @@ from findata.fixed_income import (
     merge_missing_default_terms,
 )
 from findata.history import compute_peer_spreads
-from findata.holding_tabs import quarterly_div_per_share
+from findata.holding_tabs import build_candidate_detail_rows, quarterly_div_per_share
 from findata.screener import (
     build_candidates_rows,
     compute_bdc_sector_averages,
@@ -187,9 +187,38 @@ def test_score_cef_and_fixed_income_and_stage2_selection() -> None:
     assert bdcs == ["TSLX"]
     assert cefs == ["NBB"]
 
-    rows = build_candidates_rows([tslx_res, cef_res, fi_res])
+    rows = build_candidates_rows(
+        [tslx_res, cef_res, fi_res],
+        symbol_tab_ids={"NBB": 101, "EFC-C": 202, "TSLX": 303},
+    )
     assert rows[0][0] == "Rank"
     assert rows[1][1] == "BUY TRIGGER"
+    sym_cells = {str(r[3]) for r in rows[1:]}
+    assert '=HYPERLINK("#gid=101","NBB")' in sym_cells
+    assert '=HYPERLINK("#gid=202","EFC-C")' in sym_cells
+    assert '=HYPERLINK("#gid=303","TSLX")' in sym_cells
+
+    detail = build_candidate_detail_rows(
+        "EFC-C",
+        sec_type="Preferred",
+        sleeve="Fixed Income: mREIT Pref",
+        desc="Ellington Ser C",
+        fundamental={"divFreq": 4, "divYield": 9.06},
+        nav_val=None,
+        nav_type="",
+        rsi_val=42.1,
+        sym_metrics={"Yield-to-Worst (YTW)": (0.091, "Calc")},
+        signal="BUY TRIGGER",
+        score=90,
+    )
+    assert detail[0] == ["Rubric", "Metric", "Value", "Source"]
+    assert ["Overview", "Symbol", "EFC-C", "Universe"] in detail
+    assert [
+        "Tier 1 — Systematic Income",
+        "Yield-to-Worst (YTW)",
+        0.091,
+        "Calc",
+    ] in detail
 
     avgs = compute_bdc_sector_averages(
         ["ARCC", "TSLX"],
