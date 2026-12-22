@@ -9,6 +9,7 @@ from findata.sec_bdc import (
     derive_bdc_tier_and_target,
     extract_bdc_filing_text_metrics,
     extract_bdc_xbrl_metrics,
+    parse_bdc_overrides_rows,
 )
 
 
@@ -188,3 +189,26 @@ def test_derive_bdc_tier_and_target() -> None:
     )
     assert t3["BDC Tier (1–4)"][0] == "Tier 3/4"
     assert t3["Short-Term Target Price"][0] == 7.5
+
+
+def test_parse_bdc_overrides_rows_converts_pct_currency_and_text() -> None:
+    """Manual BDC Overrides parse percentages, dollars, and text cleanly."""
+    rows = [
+        ["Symbol", "Metric", "Value", "Notes"],
+        ["BBDC", "UTI / Spillover per Share", "$0.48", "Q3 earnings call"],
+        ["BXSL", "PIK % of Total Investment Income", "4.5%", ""],
+        ["FDUS", "Watchlist Trend (Ratings 3–5)", "Stable (3.2% vs 3.1%)", "10-Q p.55"],
+    ]
+    parsed = parse_bdc_overrides_rows(rows)
+    assert parsed["BBDC"]["UTI / Spillover per Share"] == (
+        0.48,
+        "BDC Overrides (Q3 earnings call)",
+    )
+    assert parsed["BXSL"]["PIK % of Total Investment Income"] == (
+        0.045,
+        "BDC Overrides (Manual)",
+    )
+    assert parsed["FDUS"]["Watchlist Trend (Ratings 3–5)"] == (
+        "Stable (3.2% vs 3.1%)",
+        "BDC Overrides (10-Q p.55)",
+    )

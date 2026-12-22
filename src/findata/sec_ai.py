@@ -22,7 +22,7 @@ from findata.sec_bdc import (
     _strip_html,
 )
 
-AI_CACHE_VERSION = "ai-v1"
+AI_CACHE_VERSION = "ai-v2"
 DEFAULT_AGY_BIN = "/Users/kent/.zsh/bin/agy"
 
 _EXCERPT_KEYWORDS: tuple[str, ...] = (
@@ -34,18 +34,31 @@ _EXCERPT_KEYWORDS: tuple[str, ...] = (
     "pik",
     "fee waiver",
     "waived",
+    "incentive fee",
     "spillover",
-    "undistributed taxable",
+    "undistributed",
+    "excise tax",
     "risk rating",
     "internal rating",
     "investment rating",
+    "performance rating",
+    "credit quality",
+    "grade 3",
+    "category 3",
+    "rating 3",
+    "rating 4",
     "portfolio companies",
     "dividend payable",
     "distribution payable",
 )
 
 _EX99_NAME_RE = re.compile(
-    r"(?:ex(?:hibit)?[-_]?99|99[-_.]?1|earnings|press|release)",
+    r"(?:ex(?:hibit)?[-_]?99|99[-_.]?[12]|earnings|press|release|supplemental|presentation)",
+    re.IGNORECASE,
+)
+
+_MDA_START_RE = re.compile(
+    r"item\s+2\.?\s+management.{0,12}discussion\s+and\s+analysis",
     re.IGNORECASE,
 )
 
@@ -123,17 +136,29 @@ def quote_appears_in_source(quote: str | None, source_text: str) -> bool:
     return norm_quote in _normalize_for_quote_check(source_text)
 
 
+def _slice_mda_section(text_10q: str) -> str:
+    """Return the 10-Q starting at Item 2 (MD&A) to skip the SOI & TOC."""
+    matches = list(_MDA_START_RE.finditer(text_10q))
+    if not matches:
+        return text_10q
+    # The last occurrence skips the Table of Contents entry.
+    pos = matches[-1].start()
+    if pos > len(text_10q) * 0.9:
+        return text_10q
+    return text_10q[pos:]
+
+
 def _keyword_windows(text: str, max_chars: int) -> str:
     lower = text.lower()
     spans: list[tuple[int, int]] = []
     for kw in _EXCERPT_KEYWORDS:
         start_pos = 0
-        for _ in range(4):
+        for _ in range(5):
             idx = lower.find(kw, start_pos)
             if idx == -1:
                 break
-            spans.append((max(0, idx - 350), min(len(text), idx + 650)))
-            start_pos = idx + 650
+            spans.append((max(0, idx - 400), min(len(text), idx + 900)))
+            start_pos = idx + 900
     spans.sort()
     merged: list[tuple[int, int]] = []
     for s, e in spans:
@@ -157,16 +182,16 @@ def extract_relevant_excerpts(
     text_8k: str,
     text_10q: str,
     *,
-    max_8k_chars: int = 14000,
-    max_10q_chars: int = 14000,
+    max_8k_chars: int = 45000,
+    max_10q_chars: int = 32000,
 ) -> str:
-    """Build a bounded, high-signal excerpt bundle from an 8-K and 10-Q.
+    """Build a bounded, high-signal excerpt bundle from 8-K exhibits and 10-Q MD&A.
 
     Args:
-        text_8k: Plain text of the Item 2.02 8-K Exhibit 99.1 earnings release.
+        text_8k: Plain text of the Item 2.02 8-K Exhibit 99.1/99.2 releases.
         text_10q: Plain text of the latest 10-Q/10-K filing.
-        max_8k_chars: Maximum characters kept from the 8-K release.
-        max_10q_chars: Maximum characters kept from keyword windows in the 10-Q.
+        max_8k_chars: Maximum characters kept from the 8-K releases.
+        max_10q_chars: Maximum characters kept from MD&A keyword windows.
 
     Returns:
         Combined excerpt text suitable for an extraction prompt.
@@ -174,12 +199,13 @@ def extract_relevant_excerpts(
     parts: list[str] = []
     if text_8k:
         parts.append(
-            "=== 8-K EARNINGS RELEASE (EXCERPT) ===\n" + text_8k[:max_8k_chars]
+            "=== 8-K EARNINGS RELEASE & EXHIBITS ===\n" + text_8k[:max_8k_chars]
         )
     if text_10q:
-        windows = _keyword_windows(text_10q, max_10q_chars)
+        mda_text = _slice_mda_section(text_10q)
+        windows = _keyword_windows(mda_text, max_10q_chars)
         if windows:
-            parts.append("=== 10-Q / 10-K EXCERPTS ===\n" + windows)
+            parts.append("=== 10-Q / 10-K MD&A EXCERPTS ===\n" + windows)
     return "\n\n".join(parts)
 
 
@@ -439,13 +465,17 @@ def _fetch_8k_exhibit_text(
     if not candidates:
         return ""
     candidates.sort(reverse=True)
-    doc_name = candidates[0][2]
-    url = SEC_ARCHIVE_URL.format(cik_int=int(cik), acc=acc_nodash, doc=doc_name)
-    try:
-        resp = client.get(url, headers=headers, timeout=25)
-    except requests.RequestException:
-        return ""
-    return _strip_html(resp.text) if resp.ok else ""
+    # Include up to 2 Exhibit 99.x HTML/text documents (e.g., 99.1 release + 99.2 supp).
+    exhibit_texts: list[str] = []
+    for _, _, doc_name in candidates[:2]:
+        url = SEC_ARCHIVE_URL.format(cik_int=int(cik), acc=acc_nodash, doc=doc_name)
+        try:
+            resp = client.get(url, headers=headers, timeout=25)
+        except requests.RequestException:
+            continue
+        if resp.ok:
+            exhibit_texts.append(_strip_html(resp.text))
+    return "\n\n".join(exhibit_texts)
 
 
 def _fetch_10q_text(

@@ -60,9 +60,12 @@ from findata.schwab import (
 )
 from findata.sec_ai import fetch_ai_bdc_metrics
 from findata.sec_bdc import (
+    BDC_OVERRIDES_HEADERS,
+    BDC_OVERRIDES_TAB_NAME,
     DEFAULT_SEC_CACHE_DB,
     derive_bdc_tier_and_target,
     fetch_sec_credit_metrics,
+    parse_bdc_overrides_rows,
 )
 from findata.sec_cef import fetch_sec_cef_metrics
 from findata.sheets import SheetsClient, SheetsError
@@ -272,6 +275,24 @@ def _load_or_seed_terms(
     return parsed
 
 
+def _load_or_init_bdc_overrides(
+    sheets: SheetsClient,
+    log: Callable[[str], None],
+) -> dict[str, dict[str, tuple[CellValue, str]]]:
+    sheets.ensure_tabs([BDC_OVERRIDES_TAB_NAME])
+    rows = sheets.read_tab_values(BDC_OVERRIDES_TAB_NAME)
+    if not rows:
+        log(f"Initializing empty {BDC_OVERRIDES_TAB_NAME} tab...")
+        sheets.replace_tab_values(
+            BDC_OVERRIDES_TAB_NAME, [BDC_OVERRIDES_HEADERS], value_input_option="RAW"
+        )
+        return {}
+    parsed = parse_bdc_overrides_rows(rows)
+    count = sum(len(v) for v in parsed.values())
+    log(f"Loaded {count} manual override(s) from {BDC_OVERRIDES_TAB_NAME} tab.")
+    return parsed
+
+
 def _build_types_by_symbol(
     accounts: Sequence[dict[str, Any]],
     descriptions: Mapping[str, str],
@@ -325,6 +346,37 @@ def _merge_ai_bdc_metrics(
                 target["Ex-PIK Cash NII Coverage"] = (ex_pik_cov, f"Derived ({src})")
 
 
+def _apply_fixed_income_terms(
+    combined: dict[str, dict[str, tuple[CellValue, str]]],
+    symbols: set[str],
+    terms: Mapping[str, SecurityTerm],
+    prices: Mapping[str, float],
+    fundamentals: Mapping[str, Mapping[str, Any]],
+    macro_metrics: Mapping[str, tuple[CellValue, str]],
+) -> None:
+    sofr_val = _float_metric(macro_metrics, "Overnight SOFR")
+    ust5y_val = _float_metric(macro_metrics, "5-Year Treasury Yield (DGS5)")
+    for sym, term in terms.items():
+        if sym not in symbols:
+            continue
+        raw_div_amt = (fundamentals.get(sym) or {}).get("divAmount")
+        div_override = (
+            float(raw_div_amt)
+            if isinstance(raw_div_amt, (int, float))
+            and not isinstance(raw_div_amt, bool)
+            and raw_div_amt > 0
+            else None
+        )
+        fi_metrics = compute_fixed_income_metrics(
+            term,
+            prices.get(sym),
+            annual_div_override=div_override,
+            sofr_decimal=sofr_val,
+            ust5y_decimal=ust5y_val,
+        )
+        combined.setdefault(sym, {}).update(fi_metrics)
+
+
 def _collect_symbol_metrics(
     *,
     symbols: set[str],
@@ -337,6 +389,7 @@ def _collect_symbol_metrics(
     history_db_path: Path,
     sec_cache_path: Path,
     sec_user_agent: str,
+    bdc_overrides: Mapping[str, Mapping[str, tuple[CellValue, str]]],
     skip_ai: bool,
     verbose: bool,
     log: Callable[[str], None],
@@ -365,27 +418,9 @@ def _collect_symbol_metrics(
         combined.setdefault(sym, {}).update(mdict)
 
     # 2. Preferred / Note fixed-income yield & call warning math
-    sofr_val = _float_metric(macro_metrics, "Overnight SOFR")
-    ust5y_val = _float_metric(macro_metrics, "5-Year Treasury Yield (DGS5)")
-    for sym, term in terms.items():
-        if sym not in symbols:
-            continue
-        raw_div_amt = (fundamentals.get(sym) or {}).get("divAmount")
-        div_override = (
-            float(raw_div_amt)
-            if isinstance(raw_div_amt, (int, float))
-            and not isinstance(raw_div_amt, bool)
-            and raw_div_amt > 0
-            else None
-        )
-        fi_metrics = compute_fixed_income_metrics(
-            term,
-            prices.get(sym),
-            annual_div_override=div_override,
-            sofr_decimal=sofr_val,
-            ust5y_decimal=ust5y_val,
-        )
-        combined.setdefault(sym, {}).update(fi_metrics)
+    _apply_fixed_income_terms(
+        combined, symbols, terms, prices, fundamentals, macro_metrics
+    )
 
     # 3. SEC EDGAR XBRL + cached 10-Q extraction for BDCs & fixed-income issuers
     bdc_divs = {
@@ -445,6 +480,10 @@ def _collect_symbol_metrics(
         )
         for sym, mdict in cef_metrics.items():
             combined.setdefault(sym, {}).update(mdict)
+
+    # 4b. Apply manual BDC Overrides (highest priority, preserved across runs)
+    for sym, mdict in bdc_overrides.items():
+        combined.setdefault(sym, {}).update(mdict)
 
     # 5. Derive preliminary BDC Tier (1–4) & ST Target Price
     single_b = _float_metric(macro_metrics, "ICE BofA Single-B Effective Yield")
@@ -648,6 +687,7 @@ def run(args: argparse.Namespace) -> int:
     )
     rsi_by_symbol = _collect_rsi(config, symbols, log)
     terms = _load_or_seed_terms(sheets, log)
+    bdc_overrides = _load_or_init_bdc_overrides(sheets, log)
     types_by_sym = _build_types_by_symbol(accounts, descriptions, nav_types)
     symbol_metrics = _collect_symbol_metrics(
         symbols=symbols,
@@ -660,6 +700,7 @@ def run(args: argparse.Namespace) -> int:
         history_db_path=Path(args.history_db),
         sec_cache_path=Path(args.sec_cache),
         sec_user_agent=sec_user_agent,
+        bdc_overrides=bdc_overrides,
         skip_ai=args.skip_ai,
         verbose=args.verbose,
         log=log,

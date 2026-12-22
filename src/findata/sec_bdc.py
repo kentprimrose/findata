@@ -6,7 +6,7 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date
 from html.parser import HTMLParser
 from pathlib import Path
@@ -22,6 +22,8 @@ SEC_COMPANY_FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.jso
 SEC_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
 SEC_ARCHIVE_URL = "https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc}/{doc}"
 BDC_PARSE_CACHE_VERSION = "v2"
+BDC_OVERRIDES_TAB_NAME = "BDC Overrides"
+BDC_OVERRIDES_HEADERS: list[str] = ["Symbol", "Metric", "Value", "Notes"]
 
 _CACHE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sec_filing_cache (
@@ -724,6 +726,54 @@ def _fetch_company_facts(
         return None
     facts = fr.json()
     return facts if isinstance(facts, dict) else None
+
+
+def parse_bdc_overrides_rows(
+    rows: Sequence[Sequence[str]],
+) -> dict[str, dict[str, tuple[CellValue, str]]]:
+    """Parse manual entries from the ``BDC Overrides`` tab.
+
+    Numeric strings (including ``$`` / ``%`` / ``,``) are converted to floats
+    (with ``%`` values scaled to decimals so spreadsheet formatting matches).
+
+    Args:
+        rows: Raw rows read from the ``BDC Overrides`` tab.
+
+    Returns:
+        Nested mapping ``symbol -> {metric_name: (value, source_label)}``.
+    """
+    if len(rows) < 2:
+        return {}
+    header = [" ".join(c.split()) for c in rows[0]]
+    idx = {name: i for i, name in enumerate(header)}
+    if not {"Symbol", "Metric", "Value"}.issubset(idx):
+        return {}
+
+    def _cell(row: Sequence[str], col: str) -> str:
+        pos = idx.get(col)
+        if pos is None or pos >= len(row):
+            return ""
+        return row[pos].strip()
+
+    overrides: dict[str, dict[str, tuple[CellValue, str]]] = {}
+    for row in rows[1:]:
+        sym = _cell(row, "Symbol").upper()
+        metric = _cell(row, "Metric")
+        raw_val = _cell(row, "Value")
+        notes = _cell(row, "Notes")
+        if not sym or not metric or not raw_val:
+            continue
+        parsed_val: CellValue = raw_val
+        is_pct = raw_val.endswith("%")
+        cleaned = raw_val.replace("$", "").replace(",", "").replace("%", "").strip()
+        try:
+            num = float(cleaned)
+            parsed_val = round(num / 100.0, 6) if is_pct else num
+        except ValueError:
+            parsed_val = raw_val
+        src = f"BDC Overrides ({notes})" if notes else "BDC Overrides (Manual)"
+        overrides.setdefault(sym, {})[metric] = (parsed_val, src)
+    return overrides
 
 
 def fetch_sec_credit_metrics(

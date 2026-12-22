@@ -19,16 +19,20 @@ def test_quote_appears_in_source_normalizes_punctuation_and_case() -> None:
     assert not quote_appears_in_source("short", src)
 
 
-def test_extract_relevant_excerpts_includes_8k_and_10q_windows() -> None:
-    """Bundles 8-K highlights with keyword-targeted 10-Q windows."""
+def test_extract_relevant_excerpts_includes_8k_and_mda_windows() -> None:
+    """Bundles 8-K highlights with MD&A windows (skipping SOI before Item 2)."""
     excerpts = extract_relevant_excerpts(
         "Q3 2026 highlights: spillover of $0.45 per share.",
-        "Intro text " * 80 + "Our non-accrual investments were 1.2% of fair value.",
+        "Table of Contents Item 2. Management's Discussion and Analysis "
+        + "SOI noise non-accrual " * 30
+        + "Item 2. Management's Discussion and Analysis of Financial Condition "
+        + "Our non-accrual investments were 1.2% of fair value.",
     )
     assert "8-K EARNINGS RELEASE" in excerpts
     assert "spillover of $0.45 per share" in excerpts
-    assert "10-Q / 10-K EXCERPTS" in excerpts
+    assert "10-Q / 10-K MD&A EXCERPTS" in excerpts
     assert "1.2% of fair value" in excerpts
+    assert "SOI noise" not in excerpts
 
 
 def test_validate_ai_extraction_accepts_verified_and_drops_hallucinations() -> None:
